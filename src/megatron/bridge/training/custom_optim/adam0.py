@@ -7,7 +7,38 @@
 import copy
 import torch
 from typing import Literal
-from grouping import group_parameters_llm_2d1d_only
+from .grouping import group_parameters_llm_2d1d_only
+
+from .grouping import group_parameters_llm_2d1d_only
+
+def build_adam0_param_groups(model, verbose: bool = False):
+    raw_groups = group_parameters_llm_2d1d_only(
+        model,
+        verbose=verbose,
+        allow_fallback_for_unsupported=False,
+    )
+
+    param_groups = []
+    for group in raw_groups:
+        g = dict(group)
+        rule = g.pop("rule").lower()
+
+        if rule == "fallback":
+            raise ValueError("adam0 v1 does not allow fallback groups")
+
+        if rule == "adam0":
+            g.setdefault("n_attention_heads", 1)
+
+        elif rule == "adam0_att":
+            if "n_attention_heads" not in g:
+                raise ValueError("adam0_att group is missing n_attention_heads")
+
+        else:
+            raise ValueError(f"Unknown Adam0 rule: {rule}")
+
+        param_groups.append(g)
+
+    return param_groups
 
 class _Adam0(torch.optim.Optimizer):
     def __init__(self, params, lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0, n_attention_heads=None, is_vector=False):
@@ -19,7 +50,7 @@ class _Adam0(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def zero_grad(self):
+    def zero_grad(self, set_to_none: bool = False):
         # decaying gradients instead of zeroing them
         self.decay_grad()
 
