@@ -10,9 +10,13 @@ import torch.nn as nn
 # Helpers
 # -----------------------------
 
+# Fused QKV patterns we cannot recover head structure from → hard reject.
 _FUSED_QKV_RE = re.compile(
-    r"(^|\.)(query_key_value|c_attn|w_?qkv|wqkvlinear|in_proj|linear_qkv|qkv_proj|qkv)(_proj)?(\.|$)"
+    r"(^|\.)(query_key_value|c_attn|w_?qkv|wqkvlinear|in_proj|qkv_proj|qkv)(_proj)?(\.|$)"
 )
+# MCore packs Q‖K‖V into a single linear_qkv with output dim = (n_q + 2*n_kv)*head_dim.
+# We can recover per-head structure, so handle it separately instead of rejecting.
+_MCORE_LINEAR_QKV_RE = re.compile(r"(^|\.)linear_qkv(\.|$)")
 _MOE_RE = re.compile(r"(^|\.)(block_sparse_moe|moe|experts?)(\.|$)")
 _HEAD_RE = re.compile(r"(^|\.)(lm_head|embed_out)(\.|$)")
 _EMBED_RE = re.compile(r"(^|\.)(embed_tokens|word_embeddings|embeddings|wte)(\.|$)")
@@ -21,6 +25,21 @@ _EMBED_RE = re.compile(r"(^|\.)(embed_tokens|word_embeddings|embeddings|wte)(\.|
 _Q_RE = re.compile(r"(^|\.)(q_proj|w_q|wq|to_q|query|q)(\.|$)")
 _K_RE = re.compile(r"(^|\.)(k_proj|w_k|wk|to_k|key|k)(\.|$)")
 _V_RE = re.compile(r"(^|\.)(v_proj|w_v|wv|to_v|value|v)(\.|$)")
+
+
+def _is_linear_like(mod: nn.Module) -> bool:
+    if isinstance(mod, nn.Linear):
+        return True
+    # Catches TE/MCore parallel variants: TERowParallelLinear,
+    # TEColumnParallelLinear, TELayerNormColumnParallelLinear, etc.
+    return type(mod).__name__.endswith("Linear")
+
+
+def _is_embedding_like(mod: nn.Module) -> bool:
+    if isinstance(mod, nn.Embedding):
+        return True
+    # Catches VocabParallelEmbedding, TensorParallelEmbedding, etc.
+    return "Embedding" in type(mod).__name__
 
 
 def _unwrap_wrappers(m: nn.Module) -> nn.Module:
@@ -66,17 +85,18 @@ def _infer_attention_heads(m: nn.Module) -> AttnMeta:
     if n_q is None:
         raise ValueError("Could not infer num_attention_heads / n_head from config/modules.")
 
-    # KV heads (optional, for GQA/MQA models)
+    # KV heads (optional, for GQA/MQA models).
+    # num_query_groups is the MCore name; num_key_value_heads is the HF name.
     n_kv = None
     if cfg is not None:
-        for k in ("num_key_value_heads", "n_kv_head", "n_kv_heads", "num_kv_heads"):
+        for k in ("num_key_value_heads", "num_query_groups", "n_kv_head", "n_kv_heads", "num_kv_heads"):
             v = getattr(cfg, k, None)
             if isinstance(v, int) and v > 0:
                 n_kv = int(v)
                 break
     if n_kv is None:
         for _, mod in m.named_modules():
-            for k in ("num_key_value_heads", "n_kv_head", "n_kv_heads", "num_kv_heads"):
+            for k in ("num_key_value_heads", "num_query_groups", "n_kv_head", "n_kv_heads", "num_kv_heads"):
                 v = getattr(mod, k, None)
                 if isinstance(v, int) and v > 0:
                     n_kv = int(v)
@@ -108,7 +128,9 @@ def group_parameters_llm_2d1d_only(
     """
     Properties:
       - Rejects ANY trainable parameter with ndim not in {1,2}.
-      - Rejects fused-QKV attention (query_key_value / c_attn / Wqkv / etc).
+      - Rejects legacy fused-QKV attention (query_key_value / c_attn / Wqkv / etc).
+      - Handles MCore-style linear_qkv: 2D weight → fused_qkv group with
+        n_attention_heads = n_q + 2*n_kv; 1D params (layer_norm_weight) → vec group.
       - If it returns: every unique trainable param is assigned to exactly one group.
       - Unknown/unsupported trainable params cause hard failure.
       - If allow_fallback_for_unsupported=True, unsupported params are put into a fallback group
@@ -178,6 +200,7 @@ def group_parameters_llm_2d1d_only(
     g_vec: List[Tuple[str, torch.nn.Parameter]] = []
     g_attn_q: List[Tuple[str, torch.nn.Parameter]] = []
     g_attn_kv: List[Tuple[str, torch.nn.Parameter]] = []
+    g_fused_qkv: List[Tuple[str, torch.nn.Parameter]] = []
     g_2d: List[Tuple[str, torch.nn.Parameter]] = []
     g_head: List[Tuple[str, torch.nn.Parameter]] = []
     g_fallback: List[Tuple[str, torch.nn.Parameter]] = []
@@ -189,11 +212,12 @@ def group_parameters_llm_2d1d_only(
     # Walk modules to classify by module type & module name
     for mod_name, mod in m.named_modules():
         lname = mod_name.lower()
-        module_is_fused = bool(_FUSED_QKV_RE.search(lname))
+        module_is_legacy_fused = bool(_FUSED_QKV_RE.search(lname))
+        module_is_mcore_qkv = bool(_MCORE_LINEAR_QKV_RE.search(lname))
 
-        # Hard reject fused QKV if the module name indicates it
-        if module_is_fused:
-            # record direct params (recurse=False) so we can show meaningful names
+        # Hard reject legacy fused QKV (c_attn, Wqkv, etc.) whose head structure
+        # cannot be recovered without additional metadata.
+        if module_is_legacy_fused:
             for pn, p in mod.named_parameters(recurse=False):
                 if p.requires_grad:
                     full = f"{mod_name}.{pn}" if mod_name else pn
@@ -210,13 +234,27 @@ def group_parameters_llm_2d1d_only(
             full_name = f"{mod_name}.{pn}" if mod_name else pn
             full_lc = full_name.lower()
 
-            if pid in unsupported_ids or pid in moe_ids or module_is_fused:
+            if pid in unsupported_ids or pid in moe_ids or module_is_legacy_fused:
                 g_fallback.append((full_name, p))
+                continue
+
+            # MCore linear_qkv: weight (2D) → fused_qkv group; 1D scalars → vec.
+            if module_is_mcore_qkv:
+                if p.ndim == 1:
+                    g_vec.append((full_name, p))
+                else:
+                    g_fused_qkv.append((full_name, p))
                 continue
 
             # Linear params are grouped by owning linear rule.
             # Keep module-local param order (weight then bias) for deterministic weight->bias updates.
-            if isinstance(mod, nn.Linear):
+            # pn check: TE fuses a LayerNorm into some linears (TELayerNormColumnParallelLinear),
+            # adding layer_norm_weight/layer_norm_bias as direct params. Those are norm scalars,
+            # not linear weights, so they go to g_vec rather than the linear group.
+            if _is_linear_like(mod):
+                if pn not in ('weight', 'bias'):
+                    g_vec.append((full_name, p))
+                    continue
                 is_head_linear = bool(_HEAD_RE.search(lname) or _HEAD_RE.search(full_lc))
                 is_q_linear = bool(_Q_RE.search(lname))
                 is_k_linear = bool(_K_RE.search(lname))
@@ -240,7 +278,7 @@ def group_parameters_llm_2d1d_only(
                 continue
 
             # 2D classification
-            if isinstance(mod, nn.Embedding):
+            if _is_embedding_like(mod):
                 g_embed.append((full_name, p))
                 continue
 
@@ -290,9 +328,9 @@ def group_parameters_llm_2d1d_only(
         msg = f"BUG: grouping missed trainable params:\n{preview}{more}"
         raise RuntimeError(msg)
 
-    # Infer attention heads only if we actually have attention params
+    # Infer attention heads if we have any attention params (separate or fused).
     attn_meta: Optional[AttnMeta] = None
-    if g_attn_q or g_attn_kv:
+    if g_attn_q or g_attn_kv or g_fused_qkv:
         attn_meta = _infer_attention_heads(m)
 
     # Build optimizer param_groups (strip names)
@@ -310,6 +348,15 @@ def group_parameters_llm_2d1d_only(
         groups.append(
             {"params": [p for _, p in g_attn_kv], "rule": "adam0_att", "n_attention_heads": kv_heads}
         )
+    if g_fused_qkv:
+        # MCore packs Q‖K‖V: output dim = (n_q + 2*n_kv) * head_dim.
+        # Using n_q + 2*n_kv as the head count gives each real head its own
+        # 64-row (head_dim) slice in the variance computation.
+        n_kv = attn_meta.n_kv_heads if attn_meta.n_kv_heads is not None else attn_meta.n_q_heads
+        n_total = attn_meta.n_q_heads + 2 * n_kv
+        groups.append(
+            {"params": [p for _, p in g_fused_qkv], "rule": "adam0_att", "n_attention_heads": n_total}
+        )
     if g_2d:
         groups.append({"params": [p for _, p in g_2d], "rule": "adam0"})
     if g_head:
@@ -321,11 +368,12 @@ def group_parameters_llm_2d1d_only(
     if verbose:
         print("[Adam0 grouping]")
         if attn_meta is None:
-            print("  inferred_attention_heads: <none> (no attention Q/K/V params detected)")
+            print("  inferred_attention_heads: <none> (no attention params detected)")
         else:
+            n_kv_display = attn_meta.n_kv_heads if attn_meta.n_kv_heads is not None else attn_meta.n_q_heads
             print(
-                f"  inferred_attention_heads: n_q={attn_meta.n_q_heads}"
-                + (f", n_kv={attn_meta.n_kv_heads}" if attn_meta.n_kv_heads else "")
+                f"  inferred_attention_heads: n_q={attn_meta.n_q_heads}, n_kv={n_kv_display}"
+                + (f", n_total_fused={attn_meta.n_q_heads + 2 * n_kv_display}" if g_fused_qkv else "")
             )
         if tied_head_embedding:
             print("  tied_lm_head_embeddings: yes")
@@ -341,7 +389,6 @@ def group_parameters_llm_2d1d_only(
                 return
             total = sum(p.numel() for _, p in bucket)
             print(f"  {title}: {len(bucket)} params | total_numel={_format_numel(total)}")
-            # Preserve insertion order so verbose output matches actual optimizer update order.
             for n, p in bucket:
                 print(f"    - {n} | shape={tuple(p.shape)} | numel={_format_numel(p.numel())}")
 
@@ -349,6 +396,7 @@ def group_parameters_llm_2d1d_only(
         _dump("VECTOR(1D)", g_vec)
         _dump("ATTN_Q", g_attn_q)
         _dump("ATTN_KV", g_attn_kv)
+        _dump("FUSED_QKV(MCore)", g_fused_qkv)
         _dump("LINEAR_2D", g_2d)
         _dump("HEAD", g_head)
         _dump("FALLBACK", g_fallback)

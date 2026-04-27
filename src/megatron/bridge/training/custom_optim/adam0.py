@@ -36,6 +36,7 @@ def build_adam0_param_groups(model, verbose: bool = False):
         else:
             raise ValueError(f"Unknown Adam0 rule: {rule}")
 
+        g.setdefault("is_decoupled_lr", False)
         param_groups.append(g)
 
     return param_groups
