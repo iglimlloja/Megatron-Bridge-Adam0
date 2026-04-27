@@ -81,7 +81,7 @@ def main():
     cfg.scheduler.lr_warmup_iters = 1
     cfg.scheduler.lr_decay_iters = 10
     cfg.logger.log_interval = 1
-    cfg.checkpoint.save_interval = 1000000
+    cfg.checkpoint.save_interval = 0
     cfg.optimizer.use_distributed_optimizer = False
     cfg.dataset.num_workers = 0
     cfg.model.seq_length = 512
