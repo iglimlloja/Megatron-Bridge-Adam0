@@ -398,32 +398,87 @@ class TestAdam0Step2D:
 
 
 class TestAdam0Step1D:
-    """M4: _adam0_step_1d produces correct update for bias vectors."""
+    """M4: _adam0_step_1d produces correct update for bias vectors.
 
-    def _expected_update_1d(self, p_init, g, d_out_global, n_heads, lr, beta1, eps, step):
-        m   = g / (1 - beta1 ** step)
-        var = compute_attention_variance_vectorized_efficient(
-            m.view(-1, 1), beta1, n_heads, d_out_global
-        )
-        denom = (var.sqrt() + eps).view(-1)
+    The bias variance is derived from the paired weight EMA shard, matching
+    the reference FSDP implementation (adam0_torch_fsdp.py::update_biases).
+    """
+
+    @staticmethod
+    def _expected_update_1d_weighted(p_init, g_bias, weights_m, d_out_global, n_heads, lr, beta1, eps, step):
+        """Reference formula: bias variance from weight EMA."""
+        m = g_bias / (1 - beta1 ** step)
+        d_out_local = m.shape[0]
+        head_dim    = d_out_global // n_heads
+        H_local     = d_out_local // head_dim
+        d_in        = weights_m.shape[1]
+        m_heads     = weights_m.view(H_local, head_dim, d_in).transpose(1, 2)
+        variance_map = torch.zeros_like(m)
+        for h in range(H_local):
+            m_head_sq = m_heads[h] ** 2
+            total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
+            col_norms = m_head_sq.sum(dim=0)
+            v_bias    = total_var / d_in
+            scaling   = (torch.ones_like(col_norms)
+                         if col_norms.mean() < eps
+                         else col_norms / col_norms.mean())
+            variance_map[h * head_dim:(h + 1) * head_dim] = v_bias * scaling
+        denom = variance_map.sqrt() + eps
         return p_init - lr * m / denom
 
     def test_single_step_matches_reference(self):
-        bias_size   = 6
-        d_out_global = bias_size  # full bias on one rank
-        g           = torch.randn(bias_size)
-        p_data      = torch.randn(bias_size)
-        expected    = self._expected_update_1d(
-            p_data, g, d_out_global, 1, 1e-2, 0.9, 1e-8, 1
+        """Weight-coupled variance formula matches the reference loop."""
+        d_out, d_in = 4, 8
+        g_bias   = torch.randn(d_out)
+        w_m      = torch.randn(d_out, d_in)   # weight EMA shard [d_out, d_in]
+        p_data   = torch.randn(d_out)
+        expected = self._expected_update_1d_weighted(
+            p_data, g_bias, w_m, d_out, 1, 1e-2, 0.9, 1e-8, 1
         )
         p_shard = p_data.clone()
-        _adam0_step_1d(p_shard, g.clone(), d_out_global, 1, 1e-2, 0.9, 1e-8, 1)
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, 1e-2, 0.9, 1e-8, 1,
+                       weights_m_shard=w_m)
+        assert torch.allclose(p_shard, expected, atol=1e-6)
+
+    def test_multi_head_matches_reference(self):
+        """Multi-head attention bias: head-by-head variance matches reference."""
+        n_heads, head_dim, d_in = 2, 4, 8
+        d_out = n_heads * head_dim
+        g_bias = torch.randn(d_out)
+        w_m    = torch.randn(d_out, d_in)
+        p_data = torch.randn(d_out)
+        expected = self._expected_update_1d_weighted(
+            p_data, g_bias, w_m, d_out, n_heads, 1e-3, 0.85, 1e-8, 3
+        )
+        p_shard = p_data.clone()
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, n_heads, 1e-3, 0.85, 1e-8, 3,
+                       weights_m_shard=w_m)
+        assert torch.allclose(p_shard, expected, atol=1e-6)
+
+    def test_flat_weights_m_produces_uniform_scaling(self):
+        """When all weight EMA elements are equal, col_norms are uniform → scaling=1."""
+        d_out, d_in = 4, 6
+        g_bias = torch.randn(d_out)
+        w_m    = torch.ones(d_out, d_in)   # uniform → col_norms all equal
+        p_data = torch.randn(d_out)
+        p_shard = p_data.clone()
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, 1e-3, 0.9, 1e-8, 1,
+                       weights_m_shard=w_m)
+        # With uniform weights_m, scaling=1 everywhere, so variance is v_bias * 1 = v_bias
+        # The update should be non-trivially computable from total_var only.
+        total_var = (1 + 0.9) / (1 - 0.9) * (d_out * d_in)   # all ones
+        v_bias    = total_var / d_in
+        expected_denom = math.sqrt(v_bias) + 1e-8
+        m = g_bias / (1 - 0.9 ** 1)
+        expected = p_data - 1e-3 * m / expected_denom
         assert torch.allclose(p_shard, expected, atol=1e-5)
 
     def test_modifies_inplace(self):
-        p_shard    = torch.randn(4)
+        d_out, d_in = 4, 6
+        p_shard    = torch.randn(d_out)
         ptr_before = p_shard.data_ptr()
-        _adam0_step_1d(p_shard, torch.randn(4), 4, 1, 1e-3, 0.9, 1e-8, 1)
+        _adam0_step_1d(p_shard, torch.randn(d_out), d_out, 1, 1e-3, 0.9, 1e-8, 1,
+                       weights_m_shard=torch.randn(d_out, d_in))
         assert p_shard.data_ptr() == ptr_before
 
 
@@ -1047,3 +1102,255 @@ class TestFSDPLRPropagation:
         opt.optimizer.param_groups[0]['lr'] = 7e-4
         assert opt._shard_to_optgroup[id(sp1)]['lr'] == 7e-4
         assert opt._shard_to_optgroup[id(sp2)]['lr'] == 1e-3  # unchanged
+
+
+# ===========================================================================
+# Checkpoint — state_dict / load_state_dict for Adam0DistributedOptimizer
+# ===========================================================================
+
+
+class TestAdam0DistributedOptimizerCheckpoint:
+    """Verify that Adam0DistributedOptimizer.state_dict() / load_state_dict()
+    correctly serialises and restores:
+      1. Step counters (stored in self.optimizer.state per shard param)
+      2. EMA tensors (stored in shard_param.grad for fp32 and float16 paths)
+
+    Critical parity invariant: N steps + save/load + M steps must match
+    N+M continuous steps of standalone _Adam0.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 1e-2, 0.9, 1e-8, 0.01
+
+    # ---- state_dict basics --------------------------------------------------
+
+    def test_state_dict_contains_adam0_ema_key(self):
+        """state_dict must have a top-level 'adam0_ema' key."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        sp    = opt._mock_shard_params[0]
+        sp.grad = torch.ones(16) * 2.0
+
+        sd = opt.state_dict()
+        assert 'adam0_ema' in sd
+        assert 'fp32' in sd['adam0_ema']
+        assert 'float16' in sd['adam0_ema']
+
+    def test_state_dict_ema_fp32_value_matches_shard_grad(self):
+        """Saved fp32 EMA must equal current shard_param.grad at save time."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        sp    = opt._mock_shard_params[0]
+        ema_val = torch.full((16,), 5.0)
+        sp.grad = ema_val.clone()
+
+        sd = opt.state_dict()
+        assert torch.allclose(sd['adam0_ema']['fp32'][0][0], ema_val), (
+            "Saved EMA must equal shard_param.grad at save time"
+        )
+
+    def test_state_dict_ema_is_independent_copy(self):
+        """Mutating shard.grad after save must not affect the saved EMA."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        sp    = opt._mock_shard_params[0]
+        sp.grad = torch.ones(16)
+        sd = opt.state_dict()
+        sp.grad.fill_(99.0)
+        assert not torch.allclose(sd['adam0_ema']['fp32'][0][0],
+                                   torch.full((16,), 99.0)), (
+            "Saved EMA is a clone — mutating shard.grad must not affect it"
+        )
+
+    def test_state_dict_ema_is_on_cpu(self):
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        sp    = opt._mock_shard_params[0]
+        sp.grad = torch.ones(16)
+        sd = opt.state_dict()
+        assert sd['adam0_ema']['fp32'][0][0].device == torch.device('cpu')
+
+    def test_state_dict_ema_none_when_shard_grad_is_none(self):
+        """Before any fold, shard.grad is None → EMA entry must be None."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        # shard grad starts as None (no _copy_model_grads_to_main_grads called)
+        sd = opt.state_dict()
+        assert sd['adam0_ema']['fp32'][0][0] is None
+
+    def test_state_dict_contains_step_counter(self):
+        """After one step the step counter must be in step_state."""
+        p = nn.Parameter(torch.zeros(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        p.main_grad = torch.ones_like(p) * 0.1
+        opt._copy_model_grads_to_main_grads()
+        opt._adam0_step()
+
+        sd = opt.state_dict()
+        assert 'step_state' in sd, "state_dict must contain 'step_state'"
+        step = sd['step_state']['fp32'][0][0]['step']
+        assert step == 1, f"Expected step=1, got {step}"
+
+    # ---- load_state_dict ----------------------------------------------------
+
+    def test_load_state_dict_restores_step_counter(self):
+        """Step counter from checkpoint is restored in inner optimizer state."""
+        p = nn.Parameter(torch.zeros(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        p.main_grad = torch.ones_like(p) * 0.1
+
+        N = 3
+        for _ in range(N):
+            opt._copy_model_grads_to_main_grads()
+            opt._adam0_step()
+
+        sd = opt.state_dict()
+
+        p2 = nn.Parameter(torch.zeros(4, 4))
+        adam0_2 = _make_adam0([p2])
+        opt2    = _make_mock_dist_opt(adam0_2)
+        sp2     = opt2._mock_shard_params[0]
+        opt2.load_state_dict(sd)
+
+        # load_state_dict restores step counter directly to optimizer.state[sp2].
+        step = opt2.optimizer.state[sp2].get('step')
+        assert step == N, f"Step counter must be restored to {N}, got {step}"
+
+    def test_load_state_dict_restores_ema(self):
+        """EMA tensor from checkpoint is correctly written to shard_param.grad."""
+        p = nn.Parameter(torch.zeros(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        sp    = opt._mock_shard_params[0]
+        ema_val = torch.full((16,), 7.0)
+        sp.grad = ema_val.clone()
+
+        sd = opt.state_dict()
+
+        p2 = nn.Parameter(torch.zeros(4, 4))
+        adam0_2 = _make_adam0([p2])
+        opt2    = _make_mock_dist_opt(adam0_2)
+        sp2     = opt2._mock_shard_params[0]
+        opt2.load_state_dict(sd)
+
+        assert torch.allclose(sp2.grad, ema_val), (
+            "EMA must be restored to shard_param.grad from checkpoint"
+        )
+
+    def test_load_state_dict_missing_ema_key_is_graceful(self):
+        """Checkpoint without 'adam0_ema' (old format) must load without error."""
+        p = nn.Parameter(torch.zeros(4, 4))
+        adam0 = _make_adam0([p])
+        opt   = _make_mock_dist_opt(adam0)
+        p.main_grad = torch.ones_like(p) * 0.1
+        opt._copy_model_grads_to_main_grads()
+        opt._adam0_step()
+
+        # Build a checkpoint that only has step_state but no adam0_ema.
+        sd_no_ema = {'step_state': opt.state_dict()['step_state']}
+        assert 'adam0_ema' not in sd_no_ema
+
+        p2 = nn.Parameter(torch.zeros(4, 4))
+        adam0_2 = _make_adam0([p2])
+        opt2    = _make_mock_dist_opt(adam0_2)
+        sp2     = opt2._mock_shard_params[0]
+        opt2.load_state_dict(sd_no_ema)  # must not raise
+        assert opt2.optimizer.state[sp2].get('step') == 1
+
+    # ---- parity: N steps + checkpoint + M steps == N+M continuous ----------
+
+    @pytest.mark.parametrize("N,M", [(3, 3), (5, 2), (1, 5)])
+    def test_checkpoint_parity_with_standalone(self, N, M):
+        """FSDP path: N+M step parity through checkpoint save/load.
+
+        N steps with Adam0DistributedOptimizer, save, restore into a fresh
+        optimizer, then M more steps.  Results must match a standalone _Adam0
+        that ran N+M steps continuously with the same gradients.
+        """
+        torch.manual_seed(42)
+        d_out, d_in = 8, 6
+        kw = dict(lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+                  weight_decay=self._WD, n_attention_heads=1)
+
+        # ---- standalone reference -------------------------------------------
+        p_ref = nn.Parameter(torch.randn(d_out, d_in))
+        ref_opt = _make_adam0([p_ref], beta1=self._BETA1, eps=self._EPS,
+                               lr=self._LR, wd=self._WD)
+
+        # ---- FSDP path ------------------------------------------------------
+        model_p = nn.Parameter(p_ref.data.clone())
+        fsdp_inner = _make_adam0([model_p], beta1=self._BETA1, eps=self._EPS,
+                                  lr=self._LR, wd=self._WD)
+        opt     = _make_mock_dist_opt(fsdp_inner)
+        shard_p = opt._mock_shard_params[0]
+        model_p.main_grad = torch.zeros_like(model_p)
+
+        grads = [torch.randn(d_out, d_in) for _ in range(N + M)]
+
+        # Run N steps on both paths.
+        for i in range(N):
+            g = grads[i]
+            if i == 0:
+                p_ref.grad = g.clone()
+            else:
+                ref_opt.zero_grad()
+                p_ref.grad.data.add_(g)
+            ref_opt.step()
+
+            model_p.main_grad.copy_(g)
+            opt._copy_model_grads_to_main_grads()
+            opt._adam0_step()
+
+        assert torch.allclose(p_ref.data, shard_p.data.view(d_out, d_in),
+                               atol=1e-6), (
+            "Params must match after N steps before checkpointing"
+        )
+
+        # Save checkpoint and restore into a fresh optimizer.
+        sd = opt.state_dict()
+
+        # In the FSDP mock, _adam0_step updates shard_p.data in-place but model_p.data
+        # is never synced back (no all-gather in the mock).  Use the shard's updated
+        # weights as the starting point for the fresh optimizer, mirroring what a real
+        # checkpoint-load would do (load model weights → build shard).
+        model_p2 = nn.Parameter(shard_p.data.view(d_out, d_in).clone())
+        fsdp_inner2 = _make_adam0([model_p2], beta1=self._BETA1, eps=self._EPS,
+                                   lr=self._LR, wd=self._WD)
+        opt2     = _make_mock_dist_opt(fsdp_inner2)
+        shard_p2 = opt2._mock_shard_params[0]
+        model_p2.main_grad = torch.zeros_like(model_p2)
+
+        opt2.load_state_dict(sd)
+
+        # Verify checkpoint contents.
+        assert opt2.optimizer.state[shard_p2].get('step') == N, (
+            f"Step counter must be {N} after load"
+        )
+        assert torch.allclose(shard_p2.grad, shard_p.grad, atol=1e-6), (
+            "EMA (shard_param.grad) must be exactly restored from checkpoint"
+        )
+
+        # Run M more steps; results must match the continuous reference.
+        for i in range(M):
+            g = grads[N + i]
+            ref_opt.zero_grad()
+            p_ref.grad.data.add_(g)
+            ref_opt.step()
+
+            model_p2.main_grad.copy_(g)
+            opt2._copy_model_grads_to_main_grads()
+            opt2._adam0_step()
+
+            assert torch.allclose(
+                p_ref.data, shard_p2.data.view(d_out, d_in), atol=1e-6
+            ), (
+                f"Post-checkpoint step {i + 1}/{M}: FSDP shard diverges; "
+                f"max_diff="
+                f"{(p_ref.data - shard_p2.data.view(d_out, d_in)).abs().max():.2e}"
+            )

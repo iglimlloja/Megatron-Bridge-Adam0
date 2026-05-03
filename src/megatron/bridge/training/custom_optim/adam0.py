@@ -225,6 +225,53 @@ class Adam0FP32Optimizer(FP32Optimizer):
                     param.grad = param.main_grad
         return False
 
+    def state_dict(self) -> dict:
+        """Return inner optimizer state dict augmented with EMA tensors.
+
+        The EMA lives in param.main_grad (not in optimizer.state), so we add
+        an 'adam0_ema' key — a list-of-lists mirroring param_groups structure —
+        alongside the standard PyTorch state dict (step counters only).
+        """
+        if self.is_stub_optimizer:
+            return {}
+        sd = self.optimizer.state_dict()
+        ema = [
+            [
+                param.main_grad.detach().clone().cpu()
+                if hasattr(param, 'main_grad') and param.main_grad is not None
+                else None
+                for param in group['params']
+            ]
+            for group in self.optimizer.param_groups
+        ]
+        sd['adam0_ema'] = ema
+        return sd
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore inner optimizer state and EMA tensors.
+
+        Pops 'adam0_ema' before passing the remaining dict to the inner
+        optimizer so PyTorch's standard load path sees a clean state dict.
+        Missing 'adam0_ema' (old checkpoints) is handled gracefully — EMA
+        is left at whatever it was (typically zero-init).
+        """
+        if self.is_stub_optimizer:
+            return
+        sd = dict(state_dict)
+        ema = sd.pop('adam0_ema', None)
+        self.optimizer.load_state_dict(sd)
+        if ema is None:
+            return
+        for group, group_emas in zip(self.optimizer.param_groups, ema):
+            for param, saved_ema in zip(group['params'], group_emas):
+                if saved_ema is None:
+                    continue
+                t = saved_ema.to(dtype=param.data.dtype, device=param.data.device)
+                if hasattr(param, 'main_grad') and param.main_grad is not None:
+                    param.main_grad.copy_(t)
+                else:
+                    param.main_grad = t.clone()
+
 
 class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
     """Float16Optimizer that folds the Adam0 EMA decay into the bf16→fp32 grad copy.
@@ -274,6 +321,48 @@ class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
         for model_group in self.fp32_from_fp32_groups:
             for model_param in model_group:
                 model_param.grad = model_param.main_grad
+
+    def state_dict(self) -> dict:
+        """Return inner optimizer state dict augmented with EMA tensors.
+
+        EMA lives in fp32_from_float16_groups[g][p].grad.  Saved as a
+        list-of-lists indexed by (group_idx, param_idx) for stable round-trips.
+        """
+        if self.is_stub_optimizer:
+            return {}
+        sd = self.optimizer.state_dict()
+        ema = [
+            [
+                param.grad.detach().clone().cpu() if param.grad is not None else None
+                for param in group
+            ]
+            for group in self.fp32_from_float16_groups
+        ]
+        sd['adam0_ema'] = ema
+        return sd
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore inner optimizer state and EMA tensors.
+
+        Pops 'adam0_ema' before passing the remaining dict to the inner
+        optimizer.  Missing key (old checkpoints) is handled gracefully.
+        """
+        if self.is_stub_optimizer:
+            return
+        sd = dict(state_dict)
+        ema = sd.pop('adam0_ema', None)
+        self.optimizer.load_state_dict(sd)
+        if ema is None:
+            return
+        for group, group_emas in zip(self.fp32_from_float16_groups, ema):
+            for param, saved_ema in zip(group, group_emas):
+                if saved_ema is None:
+                    continue
+                t = saved_ema.to(dtype=param.data.dtype, device=param.data.device)
+                if param.grad is not None:
+                    param.grad.data.copy_(t)
+                else:
+                    param.grad = t.clone()
 
 
 class AdamW0(torch.optim.Optimizer):

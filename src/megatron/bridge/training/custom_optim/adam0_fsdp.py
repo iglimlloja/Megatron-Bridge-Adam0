@@ -206,6 +206,7 @@ class _Adam0(torch.optim.Optimizer):
                     p_local.mul_(1 - lr * weight_decay)
 
                 if g_local.ndim > 1 or is_layer_norm:
+                    self.weights_m = g_local  # captured for subsequent bias update
                     self._update_weights(
                         p_local, g_local, p,
                         lr, beta1, eps, step, n_heads, is_layer_norm,
@@ -243,12 +244,30 @@ class _Adam0(torch.optim.Optimizer):
         lr, beta1, eps, step, n_attention_heads,
     ) -> None:
         m = g_local / (1 - beta1 ** step)
-        d_out_global = p_global.shape[0]
-        # Treat bias as column vector [d_out, 1] for variance computation.
-        variance_map = compute_attention_variance_vectorized_efficient(
-            m.view(-1, 1), beta1, n_attention_heads, d_out_global
-        )
-        denom = (variance_map.sqrt() + eps).view(-1)
+        d_out_local = m.shape[0]
+        head_dim = p_global.shape[0] // n_attention_heads
+        variance_map = torch.zeros_like(m)
+
+        # Use the weight EMA (set in step() before this call) to derive bias variance.
+        # The weight shard has shape [d_out_local, d_in]; transpose to [H_local, d_in, head_dim].
+        w_m = self.weights_m
+        H_local = d_out_local // head_dim
+        m_heads = w_m.view(H_local, head_dim, w_m.shape[1]).transpose(1, 2)
+        d_in = w_m.shape[1]
+
+        for h in range(H_local):
+            start_idx = h * head_dim
+            end_idx   = (h + 1) * head_dim
+            m_head_sq = m_heads[h] ** 2                          # [d_in, head_dim]
+            total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
+            col_norms = m_head_sq.sum(dim=0)                     # [head_dim]
+            v_bias    = total_var / d_in
+            scaling   = (torch.ones_like(col_norms)
+                         if col_norms.mean() < eps
+                         else col_norms / col_norms.mean())
+            variance_map[start_idx:end_idx] = v_bias * scaling
+
+        denom = variance_map.sqrt() + eps
         p_local.addcdiv_(m, denom, value=-lr)
 
 
@@ -476,17 +495,35 @@ def _adam0_step_1d(
     beta1: float,
     eps: float,
     step: int,
+    weights_m_shard: torch.Tensor,
 ) -> None:
     """Adam0 in-place update on a shard of a 1D bias vector.
 
-    Treats the bias as a column vector [d_out, 1] for the variance map,
-    consistent with _Adam0._update_biases().  p_shard modified in-place.
+    Variance is derived from the paired weight EMA shard (weights_m_shard,
+    shape [d_out_local, d_in]), matching the reference FSDP implementation.
+    p_shard is modified in-place.
     """
     m = g_shard / (1 - beta1 ** step)
-    variance_map = compute_attention_variance_vectorized_efficient(
-        m.view(-1, 1), beta1, n_attention_heads, d_out_global
-    )
-    denom = (variance_map.sqrt() + eps).view(-1)
+    d_out_local = m.shape[0]
+    head_dim    = d_out_global // n_attention_heads
+    H_local     = d_out_local // head_dim
+    d_in        = weights_m_shard.shape[1]
+    m_heads     = weights_m_shard.view(H_local, head_dim, d_in).transpose(1, 2)
+    variance_map = torch.zeros_like(m)
+
+    for h in range(H_local):
+        start_idx = h * head_dim
+        end_idx   = (h + 1) * head_dim
+        m_head_sq = m_heads[h] ** 2                              # [d_in, head_dim]
+        total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
+        col_norms = m_head_sq.sum(dim=0)                         # [head_dim]
+        v_bias    = total_var / d_in
+        scaling   = (torch.ones_like(col_norms)
+                     if col_norms.mean() < eps
+                     else col_norms / col_norms.mean())
+        variance_map[start_idx:end_idx] = v_bias * scaling
+
+    denom = variance_map.sqrt() + eps
     p_shard.addcdiv_(m, denom, value=-lr)
 
 
@@ -660,9 +697,96 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
         self._adam0_update_groups(self.model_fp32_groups,    self.shard_fp32_groups)
         self._adam0_update_groups(self.model_float16_groups, self.shard_fp32_from_float16_groups)
 
+    # ── Checkpoint: save/restore EMA from shard .grad ────────────────────────
+
+    def state_dict(self) -> dict:
+        """Return optimizer state as a shard-indexed checkpoint dict.
+
+        PyTorch's Optimizer.state_dict() cannot be used here because step
+        counters live in self.optimizer.state[shard_param] but the shim's
+        param_groups reference model params — the two sets are disjoint.
+        We therefore iterate shard_fp32_groups / shard_fp32_from_float16_groups
+        directly and build both the step-counter list and the EMA list in the
+        same positional order so they can be restored by load_state_dict.
+
+        Format::
+            {
+              'adam0_ema':   {'fp32':    [[tensor|None, ...], ...],
+                              'float16': [[tensor|None, ...], ...]},
+              'step_state':  {'fp32':    [[{'step': int}, ...], ...],
+                              'float16': [[{'step': int}, ...], ...]},
+            }
+        """
+        if self.is_stub_optimizer:
+            return {}
+
+        def _collect(shard_groups):
+            ema_out, step_out = [], []
+            for group in shard_groups:
+                g_ema, g_step = [], []
+                for sp in group:
+                    g_ema.append(
+                        sp.grad.detach().clone().cpu() if sp.grad is not None else None
+                    )
+                    g_step.append({'step': self.optimizer.state.get(sp, {}).get('step', 0)})
+                ema_out.append(g_ema)
+                step_out.append(g_step)
+            return ema_out, step_out
+
+        fp32_ema, fp32_steps = _collect(self.shard_fp32_groups)
+        f16_ema,  f16_steps  = _collect(self.shard_fp32_from_float16_groups)
+        return {
+            'adam0_ema':  {'fp32': fp32_ema,  'float16': f16_ema},
+            'step_state': {'fp32': fp32_steps, 'float16': f16_steps},
+        }
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore step counters and EMA tensors from a checkpoint.
+
+        Iterates shard groups in the same positional order used by state_dict().
+        Missing keys ('adam0_ema', 'step_state') are handled gracefully so
+        old checkpoints that predate checkpoint support load without error.
+        """
+        if self.is_stub_optimizer:
+            return
+
+        ema        = state_dict.get('adam0_ema',  None)
+        step_state = state_dict.get('step_state', None)
+
+        def _restore_steps(shard_groups, group_steps_list):
+            for group, group_steps in zip(shard_groups, group_steps_list):
+                for param, param_step in zip(group, group_steps):
+                    self.optimizer.state.setdefault(param, {})['step'] = (
+                        param_step.get('step', 0)
+                    )
+
+        def _restore_ema(shard_groups, group_emas_list):
+            for group, group_emas in zip(shard_groups, group_emas_list):
+                for param, saved_ema in zip(group, group_emas):
+                    if saved_ema is None:
+                        continue
+                    t = saved_ema.to(dtype=param.data.dtype, device=param.data.device)
+                    if param.grad is not None:
+                        param.grad.data.copy_(t)
+                    else:
+                        param.grad = t.clone()
+
+        if step_state is not None:
+            _restore_steps(self.shard_fp32_groups,
+                           step_state.get('fp32', []))
+            _restore_steps(self.shard_fp32_from_float16_groups,
+                           step_state.get('float16', []))
+
+        if ema is not None:
+            _restore_ema(self.shard_fp32_groups,
+                         ema.get('fp32', []))
+            _restore_ema(self.shard_fp32_from_float16_groups,
+                         ema.get('float16', []))
+
     @torch.no_grad()
     def _adam0_update_groups(self, model_groups, shard_groups) -> None:
         for model_group, shard_group in zip(model_groups, shard_groups):
+            last_weight_grad_shard: torch.Tensor | None = None
             for model_param, shard_param in zip(model_group, shard_group):
                 if shard_param.grad is None:
                     continue
@@ -683,6 +807,10 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
                     shard_param.data.mul_(1 - lr * wd)
 
                 if model_param.ndim > 1 or is_vec:
+                    d_out_global = model_param.shape[0]
+                    d_in         = model_param.numel() // d_out_global
+                    d_out_local  = shard_param.grad.numel() // d_in
+                    last_weight_grad_shard = shard_param.grad.view(d_out_local, d_in)
                     _adam0_step_2d(
                         shard_param.data, shard_param.grad,
                         model_param, n_heads, lr, beta1, eps, step,
@@ -691,4 +819,5 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
                     _adam0_step_1d(
                         shard_param.data, shard_param.grad,
                         model_param.numel(), n_heads, lr, beta1, eps, step,
+                        weights_m_shard=last_weight_grad_shard,
                     )

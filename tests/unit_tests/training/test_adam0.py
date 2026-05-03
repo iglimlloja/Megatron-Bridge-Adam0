@@ -1667,3 +1667,413 @@ class TestLRPropagation:
         assert wrapper.param_groups[1]['lr'] == 1e-3  # unchanged
         assert raw_opt.param_groups[0]['lr'] == 7e-4
         assert raw_opt.param_groups[1]['lr'] == 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Tests: Adam0FP32Optimizer checkpoint (state_dict / load_state_dict)
+# ---------------------------------------------------------------------------
+
+
+class TestAdam0FP32OptimizerCheckpoint:
+    """Verify that Adam0FP32Optimizer.state_dict() / load_state_dict() correctly
+    serialises and restores the EMA stored in param.main_grad.
+
+    The critical invariant: N steps + save/load + M more steps must produce
+    identical parameter values to N+M continuous steps of standalone _Adam0.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 1e-3, 0.9, 1e-8, 0.01
+    _GRP = dict(n_attention_heads=1, is_vector=False, is_decoupled_lr=False,
+                wd_mult=1.0, lr_mult=1.0, is_expert_parallel=False)
+
+    def _make_opt(self, p: nn.Parameter, beta1: float = 0.9, lr: float = 1e-3):
+        inner = _Adam0(
+            [{"params": [p], **self._GRP}],
+            lr=lr, beta1=beta1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=1,
+        )
+        opt = object.__new__(Adam0FP32Optimizer)
+        opt.optimizer = inner
+        opt.is_stub_optimizer = False
+        return opt
+
+    class _Chunk:
+        def __init__(self, *ps): self._ps = ps
+        def parameters(self): return iter(self._ps)
+
+    # ---- state_dict basics --------------------------------------------------
+
+    def test_state_dict_contains_adam0_ema_key(self):
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.ones(4, 4) * 2.0
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+        assert 'adam0_ema' in sd, "state_dict must contain 'adam0_ema'"
+
+    def test_state_dict_ema_value_matches_main_grad(self):
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.full((4, 4), 3.0)
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+        saved = sd['adam0_ema'][0][0]
+        assert torch.allclose(saved, torch.full((4, 4), 3.0)), (
+            "Saved EMA must equal current main_grad"
+        )
+
+    def test_state_dict_ema_is_independent_copy(self):
+        """Modifying main_grad after save must not affect the saved EMA."""
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.ones(4, 4)
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+        p.main_grad.fill_(99.0)
+        assert not torch.allclose(sd['adam0_ema'][0][0], torch.full((4, 4), 99.0)), (
+            "Saved EMA is a clone — mutating main_grad must not affect it"
+        )
+
+    def test_state_dict_ema_is_on_cpu(self):
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.ones(4, 4)
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+        assert sd['adam0_ema'][0][0].device == torch.device('cpu'), (
+            "Saved EMA tensors must be on CPU for portable checkpoints"
+        )
+
+    def test_state_dict_ema_none_when_no_main_grad(self):
+        """Params without main_grad produce None entries — not a crash."""
+        p = nn.Parameter(torch.randn(4, 4))
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+        assert sd['adam0_ema'][0][0] is None, (
+            "Param without main_grad must produce a None EMA entry"
+        )
+
+    def test_state_dict_contains_step_counter(self):
+        """After one step the step counter must be in the inner state dict."""
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.ones(4, 4) * 0.1
+        opt = self._make_opt(p)
+        chunk = self._Chunk(p)
+        opt.zero_grad_buffer([chunk])
+        opt.zero_grad()
+        p.main_grad.fill_(0.1)
+        opt.prepare_grads()
+        opt.optimizer.step()
+        opt.zero_grad()
+        sd = opt.state_dict()
+        # PyTorch state_dict uses integer indices; index 0 is the first param.
+        assert 0 in sd['state'], "state_dict must contain a state entry for param 0"
+        assert sd['state'][0]['step'] == 1, "Step counter must be 1 after one step"
+
+    # ---- load_state_dict ----------------------------------------------------
+
+    def test_load_state_dict_restores_step_counter(self):
+        """Step counter from checkpoint is visible in inner optimizer state."""
+        d = 4
+        p = nn.Parameter(torch.randn(d, d))
+        p.main_grad = torch.zeros(d, d)
+        opt = self._make_opt(p)
+        chunk = self._Chunk(p)
+
+        for _ in range(3):
+            opt.zero_grad_buffer([chunk])
+            opt.zero_grad()
+            p.main_grad.fill_(0.1)
+            opt.prepare_grads()
+            opt.optimizer.step()
+            opt.zero_grad()
+
+        sd = opt.state_dict()
+
+        p2 = nn.Parameter(torch.randn(d, d))
+        p2.main_grad = torch.zeros(d, d)
+        opt2 = self._make_opt(p2)
+        opt2.load_state_dict(sd)
+
+        step = opt2.optimizer.state[p2]['step']
+        assert step == 3, f"Step counter must be restored to 3, got {step}"
+
+    def test_load_state_dict_restores_ema(self):
+        """EMA tensor from checkpoint is correctly written to main_grad."""
+        d = 4
+        p = nn.Parameter(torch.randn(d, d))
+        ema_value = torch.full((d, d), 5.0)
+        p.main_grad = ema_value.clone()
+        opt = self._make_opt(p)
+        sd = opt.state_dict()
+
+        p2 = nn.Parameter(torch.randn(d, d))
+        p2.main_grad = torch.zeros(d, d)
+        opt2 = self._make_opt(p2)
+        opt2.load_state_dict(sd)
+
+        assert torch.allclose(p2.main_grad, ema_value), (
+            "EMA must be restored to main_grad from checkpoint"
+        )
+
+    def test_load_state_dict_missing_ema_key_is_graceful(self):
+        """Old checkpoints without 'adam0_ema' must load without error."""
+        p = nn.Parameter(torch.randn(4, 4))
+        p.main_grad = torch.zeros(4, 4)
+        opt = self._make_opt(p)
+        p.grad = torch.ones(4, 4) * 0.1
+        opt.optimizer.step()
+        p.grad = None
+        sd = opt.optimizer.state_dict()  # bare inner state dict — no adam0_ema
+        assert 'adam0_ema' not in sd
+
+        p2 = nn.Parameter(p.data.clone())
+        p2.main_grad = torch.zeros(4, 4)
+        opt2 = self._make_opt(p2)
+        opt2.load_state_dict(sd)  # must not raise
+        assert opt2.optimizer.state[p2]['step'] == 1
+
+    # ---- parity: N steps + checkpoint + M steps == N+M continuous ----------
+
+    @pytest.mark.parametrize("N,M", [(3, 3), (5, 2), (1, 5)])
+    def test_checkpoint_parity_with_standalone(self, N, M):
+        """N steps + save/load + M more steps must match N+M continuous _Adam0."""
+        torch.manual_seed(0)
+        d_out, d_in = 8, 4
+        kw = dict(lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+                  weight_decay=self._WD, n_attention_heads=1)
+
+        # ---- standalone reference (continuous N+M steps) --------------------
+        p_ref = nn.Parameter(torch.randn(d_out, d_in))
+        ref_opt = _Adam0([{"params": [p_ref], **self._GRP}], **kw)
+
+        # ---- wrapper path (N steps, checkpoint, M steps) --------------------
+        p_wrap = nn.Parameter(p_ref.data.clone())
+        p_wrap.main_grad = torch.zeros(d_out, d_in)
+        wrap_opt = self._make_opt(p_wrap)
+
+        class _Chunk:
+            def parameters(self_): return iter([p_wrap])
+
+        grads = [torch.randn(d_out, d_in) for _ in range(N + M)]
+
+        # Run N steps on both paths.
+        for i in range(N):
+            g = grads[i]
+            if i == 0:
+                p_ref.grad = g.clone()
+            else:
+                ref_opt.zero_grad()
+                p_ref.grad.data.add_(g)
+            ref_opt.step()
+
+            wrap_opt.zero_grad_buffer([_Chunk()])
+            wrap_opt.zero_grad()
+            p_wrap.main_grad.add_(g)
+            wrap_opt.prepare_grads()
+            wrap_opt.optimizer.step()
+            wrap_opt.zero_grad()
+
+        assert torch.allclose(p_ref.data, p_wrap.data, atol=1e-6), (
+            "Params must match after N steps before checkpointing"
+        )
+
+        # Save and restore into a fresh optimizer.
+        sd = wrap_opt.state_dict()
+        p_fresh = nn.Parameter(p_wrap.data.clone())
+        p_fresh.main_grad = torch.zeros(d_out, d_in)
+        fresh_opt = self._make_opt(p_fresh)
+        fresh_opt.load_state_dict(sd)
+
+        # Verify checkpoint contents.
+        assert fresh_opt.optimizer.state[p_fresh]['step'] == N, (
+            f"Step counter must be {N} after load, got "
+            f"{fresh_opt.optimizer.state[p_fresh]['step']}"
+        )
+        assert torch.allclose(p_fresh.main_grad, p_wrap.main_grad, atol=1e-6), (
+            "EMA must be exactly restored from checkpoint"
+        )
+
+        class _ChunkFresh:
+            def parameters(self_): return iter([p_fresh])
+
+        # Run M more steps; results must match the continuous reference.
+        for i in range(M):
+            g = grads[N + i]
+            ref_opt.zero_grad()
+            p_ref.grad.data.add_(g)
+            ref_opt.step()
+
+            fresh_opt.zero_grad_buffer([_ChunkFresh()])
+            fresh_opt.zero_grad()
+            p_fresh.main_grad.add_(g)
+            fresh_opt.prepare_grads()
+            fresh_opt.optimizer.step()
+            fresh_opt.zero_grad()
+
+            assert torch.allclose(p_ref.data, p_fresh.data, atol=1e-6), (
+                f"Post-checkpoint step {i + 1}/{M}: params diverge; "
+                f"max_diff={(p_ref.data - p_fresh.data).abs().max():.2e}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Tests: Adam0Float16Optimizer checkpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAdam0Float16OptimizerCheckpoint:
+    """Verify that Adam0Float16Optimizer.state_dict() / load_state_dict()
+    correctly serialises and restores the EMA stored in fp32_master.grad.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 1e-3, 0.9, 1e-8, 0.01
+    _GRP = dict(n_attention_heads=1, is_vector=False, is_decoupled_lr=False,
+                wd_mult=1.0, lr_mult=1.0, is_expert_parallel=False)
+
+    def _make_opt(self, bf16_param, fp32_param, beta1=0.9, lr=1e-3):
+        inner = _Adam0(
+            [{"params": [fp32_param], **self._GRP}],
+            lr=lr, beta1=beta1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=1,
+        )
+        opt = object.__new__(Adam0Float16Optimizer)
+        opt.optimizer = inner
+        opt.float16_groups = [[bf16_param]]
+        opt.fp32_from_float16_groups = [[fp32_param]]
+        opt.fp32_from_fp32_groups = []
+        opt.is_stub_optimizer = False
+        return opt
+
+    # ---- state_dict basics --------------------------------------------------
+
+    def test_state_dict_contains_adam0_ema_key(self):
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        fp32.grad = torch.full((4, 4), 2.5)
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        sd = opt.state_dict()
+        assert 'adam0_ema' in sd
+
+    def test_state_dict_ema_matches_fp32_grad(self):
+        """Saved EMA must equal fp32 master param's .grad at save time."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        ema = torch.full((4, 4), 1.5)
+        fp32.grad = ema.clone()
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        sd = opt.state_dict()
+        assert torch.allclose(sd['adam0_ema'][0][0], ema), (
+            "Saved EMA must match fp32 master .grad"
+        )
+
+    def test_state_dict_ema_is_independent_copy(self):
+        fp32 = nn.Parameter(torch.ones(4, 4))
+        fp32.grad = torch.ones(4, 4)
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        sd = opt.state_dict()
+        fp32.grad.fill_(99.0)
+        assert not torch.allclose(sd['adam0_ema'][0][0], torch.full((4, 4), 99.0))
+
+    def test_load_state_dict_restores_ema(self):
+        """EMA is correctly restored to fp32_master.grad from checkpoint."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        ema_val = torch.full((4, 4), 3.0)
+        fp32.grad = ema_val.clone()
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        sd = opt.state_dict()
+
+        fp32_fresh = nn.Parameter(fp32.data.clone())
+        bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
+        opt2 = self._make_opt(bf16_fresh, fp32_fresh)
+        opt2.load_state_dict(sd)
+
+        assert torch.allclose(fp32_fresh.grad, ema_val), (
+            "EMA must be restored to fp32 master .grad after load"
+        )
+
+    def test_load_state_dict_missing_ema_key_is_graceful(self):
+        """Old checkpoint without 'adam0_ema' must not raise."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        fp32.grad = torch.ones(4, 4) * 0.1
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        fp32.grad = torch.ones(4, 4) * 0.1
+        opt.optimizer.step()
+        sd_bare = opt.optimizer.state_dict()
+        assert 'adam0_ema' not in sd_bare
+
+        fp32_fresh = nn.Parameter(fp32.data.clone())
+        bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
+        opt2 = self._make_opt(bf16_fresh, fp32_fresh)
+        opt2.load_state_dict(sd_bare)  # must not raise
+
+    # ---- parity: N steps + checkpoint + M steps == N+M continuous ----------
+
+    @pytest.mark.parametrize("N,M", [(3, 3), (5, 2)])
+    def test_checkpoint_parity_with_standalone(self, N, M):
+        """bf16 path: N+M step parity through checkpoint save/load."""
+        torch.manual_seed(7)
+        d_out, d_in = 8, 4
+        kw = dict(lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+                  weight_decay=self._WD, n_attention_heads=1)
+
+        # ---- standalone fp32 reference (continuous N+M steps) ---------------
+        p_ref = nn.Parameter(torch.randn(d_out, d_in))
+        ref_opt = _Adam0([{"params": [p_ref], **self._GRP}], **kw)
+
+        # ---- bf16 wrapper path (N steps, checkpoint, M steps) ---------------
+        p_master = nn.Parameter(p_ref.data.clone())
+        p_bf16 = nn.Parameter(p_master.data.bfloat16())
+        wrap_opt = self._make_opt(p_bf16, p_master)
+
+        grads_bf16 = [torch.randn(d_out, d_in, dtype=torch.bfloat16)
+                      for _ in range(N + M)]
+
+        for i in range(N):
+            g_bf16 = grads_bf16[i]
+            g_fp32 = g_bf16.float()
+
+            if i == 0:
+                p_ref.grad = g_fp32.clone()
+            else:
+                ref_opt.zero_grad()
+                p_ref.grad.data.add_(g_fp32)
+            ref_opt.step()
+
+            p_bf16.main_grad = g_bf16.clone()
+            wrap_opt._copy_model_grads_to_main_grads()
+            wrap_opt.optimizer.step()
+            wrap_opt.zero_grad(set_to_none=False)
+
+        assert torch.allclose(p_ref.data, p_master.data, atol=1e-5), (
+            "bf16 master params must match reference after N steps"
+        )
+
+        sd = wrap_opt.state_dict()
+
+        p_master_fresh = nn.Parameter(p_master.data.clone())
+        p_bf16_fresh = nn.Parameter(p_master_fresh.data.bfloat16())
+        fresh_opt = self._make_opt(p_bf16_fresh, p_master_fresh)
+        fresh_opt.load_state_dict(sd)
+
+        assert fresh_opt.optimizer.state[p_master_fresh]['step'] == N
+        assert torch.allclose(p_master_fresh.grad, p_master.grad, atol=1e-6), (
+            "EMA (fp32 master .grad) must be restored from checkpoint"
+        )
+
+        for i in range(M):
+            g_bf16 = grads_bf16[N + i]
+            g_fp32 = g_bf16.float()
+
+            ref_opt.zero_grad()
+            p_ref.grad.data.add_(g_fp32)
+            ref_opt.step()
+
+            p_bf16_fresh.main_grad = g_bf16.clone()
+            fresh_opt._copy_model_grads_to_main_grads()
+            fresh_opt.optimizer.step()
+            fresh_opt.zero_grad(set_to_none=False)
+
+            assert torch.allclose(p_ref.data, p_master_fresh.data, atol=1e-5), (
+                f"Post-checkpoint step {i + 1}/{M}: bf16 master diverges; "
+                f"max_diff={(p_ref.data - p_master_fresh.data).abs().max():.2e}"
+            )
