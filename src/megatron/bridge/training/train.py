@@ -847,9 +847,14 @@ def train_step(
 
     rerun_state_machine = get_rerun_state_machine()
     while rerun_state_machine.should_run_forward_backward(data_iterator):
-        # Set grad to zero.
-        for model_chunk in model:
-            model_chunk.zero_grad_buffer()
+        # Set grad to zero.  Optimizers that manage their own gradient buffer lifecycle
+        # (e.g. Adam0FP32Optimizer, which decays rather than zeros the buffer) expose a
+        # zero_grad_buffer(model) method.  Fall back to the standard model-level call otherwise.
+        if hasattr(optimizer, 'zero_grad_buffer'):
+            optimizer.zero_grad_buffer(model)
+        else:
+            for model_chunk in model:
+                model_chunk.zero_grad_buffer()
         optimizer.zero_grad()
 
         _handle_mxfp8_param_buffer_copy(

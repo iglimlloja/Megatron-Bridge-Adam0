@@ -9,7 +9,8 @@ import torch
 from typing import Literal
 from .grouping import group_parameters_llm_2d1d_only
 
-from .grouping import group_parameters_llm_2d1d_only
+from megatron.core.optimizer import FP32Optimizer
+from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
 
 def build_adam0_param_groups(model, verbose: bool = False):
     raw_groups = group_parameters_llm_2d1d_only(
@@ -145,6 +146,134 @@ class _Adam0(torch.optim.Optimizer):
         variance_map = self.compute_attention_variance_vectorized_efficient(m, beta1, n_attention_heads)
         denom = variance_map.sqrt() + eps        
         p.data.addcdiv_(m[:, 0], denom[:, 0], value=-lr)
+
+
+class Adam0FP32Optimizer(FP32Optimizer):
+    """FP32Optimizer that achieves zero extra optimizer state for Adam0.
+
+    Translation of standalone _Adam0's zero_grad trick to MCore DDP:
+
+      Standalone _Adam0:
+        zero_grad()  → param.grad  *= beta1       (decay in-place)
+        backward()   → param.grad  += new_grad    (PyTorch accumulates)
+        step()       → uses param.grad  = EMA
+
+      MCore DDP (this class):
+        zero_grad_buffer() → param.main_grad *= beta1    (decay in-place)
+        backward()         → DDP hook: main_grad += new_grad
+        prepare_grads()    → param.grad = param.main_grad  (reference, no copy)
+        step()             → uses param.grad = EMA
+
+    param.main_grad is the DDP gradient bucket that already exists — no extra tensor
+    is allocated.  The optimizer state dict (_Adam0.state) holds only a step counter.
+    """
+
+    def zero_grad_buffer(self, model_chunks: list) -> None:
+        """Decay main_grad by beta1 instead of zeroing — this is the EMA decay step.
+
+        Called by train.py in place of model_chunk.zero_grad_buffer().  After this,
+        DDP's backward post-hook adds the fresh gradient on top:
+            main_grad = beta1 * prev_main_grad + new_grad  →  EMA
+        """
+        adam0_beta1 = {
+            id(p): g['beta1']
+            for g in self.optimizer.param_groups
+            for p in g['params']
+        }
+
+        chunks = model_chunks if isinstance(model_chunks, list) else [model_chunks]
+        for chunk in chunks:
+            for param in chunk.parameters():
+                if not hasattr(param, 'main_grad'):
+                    continue
+                # Reset so the backward hook adds the fresh gradient to main_grad.
+                if hasattr(param, 'grad_added_to_main_grad'):
+                    param.grad_added_to_main_grad = False
+                if id(param) in adam0_beta1:
+                    param.main_grad.mul_(adam0_beta1[id(param)])
+                else:
+                    param.main_grad.zero_()
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear param.grad so autograd allocates a fresh gradient tensor each backward.
+
+        Without this, if param.grad aliases main_grad from the previous prepare_grads(),
+        autograd would accumulate the new gradient directly into main_grad — which has
+        already been correctly decayed by zero_grad_buffer().  That double-accumulation
+        would then cause DDP's post-hook to add param.grad (= main_grad) to main_grad
+        again, doubling the gradient.  Setting param.grad = None avoids this.
+        """
+        if self.is_stub_optimizer:
+            return
+        for group in self.optimizer.param_groups:
+            for param in group['params']:
+                param.grad = None
+
+    def prepare_grads(self) -> bool:
+        """Alias param.grad to param.main_grad — which now holds the EMA.
+
+        At this point backward() has already run, so:
+            main_grad = beta1 * prev_main_grad + new_grad  (via decay + DDP hook)
+        We just expose it as param.grad for clip_grad_norm() and _Adam0.step().
+        This is identical to FP32Optimizer.prepare_grads() — no extra allocation.
+        """
+        if self.is_stub_optimizer:
+            return False
+        for group in self.optimizer.param_groups:
+            for param in group['params']:
+                if hasattr(param, 'main_grad'):
+                    param.grad = param.main_grad
+        return False
+
+
+class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
+    """Float16Optimizer that folds the Adam0 EMA decay into the bf16→fp32 grad copy.
+
+    In the bf16 pipeline, _copy_model_grads_to_main_grads creates a *new* fp32 tensor
+    via .float(), so the reference trick used in the fp32 path does not apply.
+    Instead we move the EMA decay here:
+      fp32_grad = beta1 * fp32_grad + bf16_main_grad.float()
+    and zero_grad only clears the bf16 model-param gradient buffers.
+    """
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        if self.is_stub_optimizer:
+            return
+        # Clear bf16 model-param grad buffers — these are temporary backward scratch.
+        # Do NOT touch fp32_from_float16_groups: they carry the fp32 EMA state.
+        from megatron.core.optimizer.optimizer import _zero_grad_group_helper
+        for group in self.float16_groups:
+            _zero_grad_group_helper(group, set_to_none)
+        for group in self.fp32_from_fp32_groups:
+            _zero_grad_group_helper(group, set_to_none)
+
+    def _copy_model_grads_to_main_grads(self) -> None:
+        # bf16 params: fold EMA decay into the copy rather than overwriting.
+        for group_idx, (model_group, main_group) in enumerate(
+            zip(self.float16_groups, self.fp32_from_float16_groups)
+        ):
+            beta1 = self.optimizer.param_groups[group_idx]['beta1']
+            for model_param, main_param in zip(model_group, main_group):
+                if hasattr(model_param, 'main_grad'):
+                    new_fp32 = model_param.main_grad.float()
+                elif model_param.grad is not None:
+                    new_fp32 = model_param.grad.float()
+                else:
+                    model_param.grad = None
+                    continue
+
+                if main_param.grad is not None:
+                    # EMA update: g_t = beta1 * g_{t-1} + new_grad
+                    main_param.grad.data.mul_(beta1).add_(new_fp32)
+                else:
+                    main_param.grad = new_fp32  # first step, no prior EMA
+
+                model_param.grad = None
+
+        # fp32 params: standard reference assignment (same as base class).
+        for model_group in self.fp32_from_fp32_groups:
+            for model_param in model_group:
+                model_param.grad = model_param.main_grad
 
 
 class AdamW0(torch.optim.Optimizer):
