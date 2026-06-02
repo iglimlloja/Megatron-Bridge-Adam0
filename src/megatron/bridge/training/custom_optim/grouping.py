@@ -210,14 +210,27 @@ def group_parameters_llm_2d1d_only(
     unknown_2d_hits: List[Tuple[str, str, Tuple[int, ...]]] = []
 
     # Walk modules to classify by module type & module name
+    fused_qkv_head_overrides: Dict[int, int] = {}
     for mod_name, mod in m.named_modules():
         lname = mod_name.lower()
         module_is_legacy_fused = bool(_FUSED_QKV_RE.search(lname))
         module_is_mcore_qkv = bool(_MCORE_LINEAR_QKV_RE.search(lname))
 
+        # Legacy fused-QKV opt-in: if the module exposes an `adam0_n_attention_heads`
+        # attribute, recover the head structure from the hint instead of rejecting.
+        # The hint must equal the total head count packed into the fused weight
+        # (e.g. n_q + 2*n_kv for GQA). This lets users of Hugging Face checkpoints
+        # with c_attn / query_key_value layers opt in to Adam0 without rewriting
+        # the model.
+        legacy_fused_override = (
+            module_is_legacy_fused
+            and isinstance(getattr(mod, "adam0_n_attention_heads", None), int)
+            and getattr(mod, "adam0_n_attention_heads") > 0
+        )
+
         # Hard reject legacy fused QKV (c_attn, Wqkv, etc.) whose head structure
-        # cannot be recovered without additional metadata.
-        if module_is_legacy_fused:
+        # cannot be recovered without additional metadata — UNLESS opted-in above.
+        if module_is_legacy_fused and not legacy_fused_override:
             for pn, p in mod.named_parameters(recurse=False):
                 if p.requires_grad:
                     full = f"{mod_name}.{pn}" if mod_name else pn
@@ -234,8 +247,21 @@ def group_parameters_llm_2d1d_only(
             full_name = f"{mod_name}.{pn}" if mod_name else pn
             full_lc = full_name.lower()
 
-            if pid in unsupported_ids or pid in moe_ids or module_is_legacy_fused:
+            if pid in unsupported_ids or pid in moe_ids or (
+                module_is_legacy_fused and not legacy_fused_override
+            ):
                 g_fallback.append((full_name, p))
+                continue
+
+            # Opt-in fused-QKV: route the same way as MCore linear_qkv, but
+            # record the per-param head override so the post-loop group builder
+            # uses it instead of the auto-inferred attn_meta.
+            if legacy_fused_override:
+                if p.ndim == 1:
+                    g_vec.append((full_name, p))
+                else:
+                    g_fused_qkv.append((full_name, p))
+                    fused_qkv_head_overrides[pid] = int(mod.adam0_n_attention_heads)
                 continue
 
             # MCore linear_qkv: weight (2D) → fused_qkv group; 1D scalars → vec.
@@ -352,11 +378,28 @@ def group_parameters_llm_2d1d_only(
         # MCore packs Q‖K‖V: output dim = (n_q + 2*n_kv) * head_dim.
         # Using n_q + 2*n_kv as the head count gives each real head its own
         # 64-row (head_dim) slice in the variance computation.
-        n_kv = attn_meta.n_kv_heads if attn_meta.n_kv_heads is not None else attn_meta.n_q_heads
-        n_total = attn_meta.n_q_heads + 2 * n_kv
-        groups.append(
-            {"params": [p for _, p in g_fused_qkv], "rule": "adam0_att", "n_attention_heads": n_total}
-        )
+        # Opt-in legacy fused-QKV layers (with adam0_n_attention_heads hint)
+        # may use a different head count than the model-wide auto-inferred one,
+        # so we split into per-head-count subgroups to honour per-module hints.
+        by_heads: Dict[int, List[torch.nn.Parameter]] = {}
+        if attn_meta is not None:
+            n_kv = attn_meta.n_kv_heads if attn_meta.n_kv_heads is not None else attn_meta.n_q_heads
+            default_total = attn_meta.n_q_heads + 2 * n_kv
+        else:
+            default_total = None
+        for _, p in g_fused_qkv:
+            n_heads_p = fused_qkv_head_overrides.get(id(p), default_total)
+            assert n_heads_p is not None, (
+                "fused_qkv group has params with no head count; either provide a config "
+                "with num_attention_heads/num_query_groups, or set "
+                "`module.adam0_n_attention_heads` on each legacy fused-QKV module."
+            )
+            by_heads.setdefault(n_heads_p, []).append(p)
+        for n_heads_p, params in sorted(by_heads.items()):
+            groups.append({
+                "params": params, "rule": "adam0_att",
+                "n_attention_heads": n_heads_p,
+            })
     if g_2d:
         groups.append({"params": [p for _, p in g_2d], "rule": "adam0"})
     if g_head:

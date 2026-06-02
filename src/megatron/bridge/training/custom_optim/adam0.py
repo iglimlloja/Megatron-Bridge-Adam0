@@ -272,6 +272,25 @@ class Adam0FP32Optimizer(FP32Optimizer):
                 else:
                     param.main_grad = t.clone()
 
+    def sharded_state_dict(self, *args, **kwargs):
+        """Distributed checkpoint format is not yet supported for Adam0.
+
+        The inherited FP32Optimizer.sharded_state_dict() would call
+        optim_state_to_sharding_state on the result of self.state_dict(),
+        but our 'adam0_ema' key lives at the top level (not inside
+        state_dict['state'][pid]), so the EMA would be silently dropped.
+
+        Until a proper override is implemented (see ADAM0_INTEGRATION.md item #4),
+        callers must use the positional state_dict() / load_state_dict() pair,
+        which works within the same DP/TP/PP layout.
+        """
+        raise NotImplementedError(
+            "Adam0FP32Optimizer does not yet support MCore distributed-checkpoint "
+            "format. Use state_dict()/load_state_dict() with a matching DP/TP/PP "
+            "layout; see docs/ADAM0_INTEGRATION.md item #4 for the implementation "
+            "path."
+        )
+
 
 class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
     """Float16Optimizer that folds the Adam0 EMA decay into the bf16→fp32 grad copy.
@@ -323,35 +342,48 @@ class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
                 model_param.grad = model_param.main_grad
 
     def state_dict(self) -> dict:
-        """Return inner optimizer state dict augmented with EMA tensors.
+        """Return state dict in MCore Float16Optimizer format + adam0_ema.
+
+        MCore's Float16OptimizerWithFloat16Params.sharded_state_dict() calls
+        self.state_dict() and expects the keys 'optimizer', 'fp32_from_fp16_params'
+        (and optionally 'grad_scaler').  We match that layout and append 'adam0_ema'.
 
         EMA lives in fp32_from_float16_groups[g][p].grad.  Saved as a
         list-of-lists indexed by (group_idx, param_idx) for stable round-trips.
         """
         if self.is_stub_optimizer:
             return {}
-        sd = self.optimizer.state_dict()
-        ema = [
+        sd: dict = {}
+        sd['optimizer'] = self.optimizer.state_dict()
+        grad_scaler = getattr(self, 'grad_scaler', None)
+        if grad_scaler:
+            sd['grad_scaler'] = grad_scaler.state_dict()
+        sd['fp32_from_fp16_params'] = self.fp32_from_float16_groups
+        sd['adam0_ema'] = [
             [
                 param.grad.detach().clone().cpu() if param.grad is not None else None
                 for param in group
             ]
             for group in self.fp32_from_float16_groups
         ]
-        sd['adam0_ema'] = ema
         return sd
 
     def load_state_dict(self, state_dict: dict) -> None:
         """Restore inner optimizer state and EMA tensors.
 
-        Pops 'adam0_ema' before passing the remaining dict to the inner
-        optimizer.  Missing key (old checkpoints) is handled gracefully.
+        Handles both the MCore-wrapped format {'optimizer': {...}, ...} produced
+        by the current state_dict() and the legacy flat format {'state': ...,
+        'param_groups': ...} used in older checkpoints and unit tests.
+        Missing 'adam0_ema' (old checkpoints) is handled gracefully.
         """
         if self.is_stub_optimizer:
             return
         sd = dict(state_dict)
         ema = sd.pop('adam0_ema', None)
-        self.optimizer.load_state_dict(sd)
+        # MCore-wrapped format stores the inner optimizer state under 'optimizer'.
+        # Fall back to the dict itself for the legacy flat format.
+        inner_sd = sd.get('optimizer', sd)
+        self.optimizer.load_state_dict(inner_sd)
         if ema is None:
             return
         for group, group_emas in zip(self.fp32_from_float16_groups, ema):
@@ -363,6 +395,21 @@ class Adam0Float16Optimizer(Float16OptimizerWithFloat16Params):
                     param.grad.data.copy_(t)
                 else:
                     param.grad = t.clone()
+
+    def sharded_state_dict(self, *args, **kwargs):
+        """Distributed checkpoint format is not yet supported for Adam0.
+
+        Like Adam0FP32Optimizer, the EMA lives outside state_dict['state']
+        (in fp32_from_float16_groups[g][p].grad), so the parent class's
+        sharding helper would silently drop it.  See item #4 in
+        docs/ADAM0_INTEGRATION.md for the implementation path.
+        """
+        raise NotImplementedError(
+            "Adam0Float16Optimizer does not yet support MCore distributed-checkpoint "
+            "format. Use state_dict()/load_state_dict() with a matching DP/TP/PP "
+            "layout; see docs/ADAM0_INTEGRATION.md item #4 for the implementation "
+            "path."
+        )
 
 
 class AdamW0(torch.optim.Optimizer):

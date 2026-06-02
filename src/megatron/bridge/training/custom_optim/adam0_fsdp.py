@@ -206,7 +206,6 @@ class _Adam0(torch.optim.Optimizer):
                     p_local.mul_(1 - lr * weight_decay)
 
                 if g_local.ndim > 1 or is_layer_norm:
-                    self.weights_m = g_local  # captured for subsequent bias update
                     self._update_weights(
                         p_local, g_local, p,
                         lr, beta1, eps, step, n_heads, is_layer_norm,
@@ -243,32 +242,22 @@ class _Adam0(torch.optim.Optimizer):
         self, p_local, g_local, p_global,
         lr, beta1, eps, step, n_attention_heads,
     ) -> None:
-        m = g_local / (1 - beta1 ** step)
-        d_out_local = m.shape[0]
-        head_dim = p_global.shape[0] // n_attention_heads
-        variance_map = torch.zeros_like(m)
+        """Bias-self variance: treat the 1D bias EMA as a [d_out_local, 1] matrix
+        and reuse the same per-head variance helper as the weight path.
 
-        # Use the weight EMA (set in step() before this call) to derive bias variance.
-        # The weight shard has shape [d_out_local, d_in]; transpose to [H_local, d_in, head_dim].
-        w_m = self.weights_m
-        H_local = d_out_local // head_dim
-        m_heads = w_m.view(H_local, head_dim, w_m.shape[1]).transpose(1, 2)
-        d_in = w_m.shape[1]
-
-        for h in range(H_local):
-            start_idx = h * head_dim
-            end_idx   = (h + 1) * head_dim
-            m_head_sq = m_heads[h] ** 2                          # [d_in, head_dim]
-            total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
-            col_norms = m_head_sq.sum(dim=0)                     # [head_dim]
-            v_bias    = total_var / d_in
-            scaling   = (torch.ones_like(col_norms)
-                         if col_norms.mean() < eps
-                         else col_norms / col_norms.mean())
-            variance_map[start_idx:end_idx] = v_bias * scaling
-
+        For an attention bias (H>1) with whole-head shards, the per-head row/col
+        computation is local: no all_reduce is dispatched. For an MLP bias (H=1)
+        the helper all_reduces col/total when sharded — though col == total in
+        the d_in==1 case, so the variance reduces analytically to `scale * m_i^2`.
+        This matches the DDP bias path (adam0.py::update_biases) bit-for-bit.
+        """
+        m_local = g_local[:, None] / (1 - beta1 ** step)  # [d_out_local, 1]
+        d_out_global = p_global.shape[0]
+        variance_map = compute_attention_variance_vectorized_efficient(
+            m_local, beta1, n_attention_heads, d_out_global,
+        )
         denom = variance_map.sqrt() + eps
-        p_local.addcdiv_(m, denom, value=-lr)
+        p_local.addcdiv_(m_local[:, 0], denom[:, 0], value=-lr)
 
 
 # ---------------------------------------------------------------------------
@@ -495,36 +484,25 @@ def _adam0_step_1d(
     beta1: float,
     eps: float,
     step: int,
-    weights_m_shard: torch.Tensor,
 ) -> None:
     """Adam0 in-place update on a shard of a 1D bias vector.
 
-    Variance is derived from the paired weight EMA shard (weights_m_shard,
-    shape [d_out_local, d_in]), matching the reference FSDP implementation.
-    p_shard is modified in-place.
+    Uses bias-self variance: the bias EMA is reshaped to [d_out_local, 1] and
+    fed through the same per-head variance helper as 2D weights.  This matches
+    the DDP path (adam0.py::update_biases) bit-for-bit and removes the previous
+    dependency on a paired weight-EMA shard.
+
+    For attention biases (H>1) with whole-head shards, the per-head computation
+    is purely local.  For MLP biases (H=1) the helper all_reduces col/total —
+    though col == total in the d_in==1 case, so the variance always reduces to
+    `scale * m_i^2`.  p_shard is modified in-place.
     """
-    m = g_shard / (1 - beta1 ** step)
-    d_out_local = m.shape[0]
-    head_dim    = d_out_global // n_attention_heads
-    H_local     = d_out_local // head_dim
-    d_in        = weights_m_shard.shape[1]
-    m_heads     = weights_m_shard.view(H_local, head_dim, d_in).transpose(1, 2)
-    variance_map = torch.zeros_like(m)
-
-    for h in range(H_local):
-        start_idx = h * head_dim
-        end_idx   = (h + 1) * head_dim
-        m_head_sq = m_heads[h] ** 2                              # [d_in, head_dim]
-        total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
-        col_norms = m_head_sq.sum(dim=0)                         # [head_dim]
-        v_bias    = total_var / d_in
-        scaling   = (torch.ones_like(col_norms)
-                     if col_norms.mean() < eps
-                     else col_norms / col_norms.mean())
-        variance_map[start_idx:end_idx] = v_bias * scaling
-
+    m_local = g_shard[:, None] / (1 - beta1 ** step)  # [d_out_local, 1]
+    variance_map = compute_attention_variance_vectorized_efficient(
+        m_local, beta1, n_attention_heads, d_out_global,
+    )
     denom = variance_map.sqrt() + eps
-    p_shard.addcdiv_(m, denom, value=-lr)
+    p_shard.addcdiv_(m_local[:, 0], denom[:, 0], value=-lr)
 
 
 # ---------------------------------------------------------------------------
@@ -589,26 +567,41 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
             data_parallel_group_idx=data_parallel_group_idx,
             distributed_optimizer_instance_id=distributed_optimizer_instance_id,
         )
-        # Build shard-param → hyperparameter-group lookup.
-        # MCore's DistributedOptimizer replaces self.optimizer.param_groups with
-        # the orig groups (model params), but _adam0_update_groups iterates shard
-        # params — which are distinct objects.  We must key on shard param IDs.
-        # We derive the mapping by pairing the model/shard group lists set by
-        # _build_model_and_main_param_groups (now available after super().__init__).
-        self._shard_to_optgroup: dict[int, dict] = {}
-        _model_to_group: dict[int, dict] = {
+        # Build shard-param → Adam0 hyperparameter-group lookup.
+        # MCore's _get_param_groups_and_buffers merges all params into one flat
+        # group without Adam0-specific fields (is_vector, n_attention_heads).
+        # We therefore derive Adam0 metadata directly from build_adam0_param_groups
+        # (keyed on model param id), then map shard params via the
+        # model_fp32_groups / model_float16_groups ↔ shard_* correspondence that
+        # _build_model_and_main_param_groups sets up after super().__init__().
+        from megatron.bridge.training.custom_optim.adam0 import build_adam0_param_groups
+        from megatron.bridge.training.custom_optim.chunk_view import ModelChunksView
+
+        adam0_groups = build_adam0_param_groups(ModelChunksView(model_chunks))
+        _model_to_adam0_meta: dict[int, dict] = {
             id(p): g
-            for g in self.optimizer.param_groups
+            for g in adam0_groups
             for p in g["params"]
         }
+        self._shard_to_optgroup: dict[int, dict] = {}
         for model_groups, shard_groups in [
             (self.model_fp32_groups,    self.shard_fp32_groups),
             (self.model_float16_groups, self.shard_fp32_from_float16_groups),
         ]:
             for model_group, shard_group in zip(model_groups, shard_groups):
                 for mp, sp in zip(model_group, shard_group):
-                    if id(mp) in _model_to_group:
-                        self._shard_to_optgroup[id(sp)] = _model_to_group[id(mp)]
+                    if id(mp) in _model_to_adam0_meta:
+                        self._shard_to_optgroup[id(sp)] = _model_to_adam0_meta[id(mp)]
+
+        # Store static Adam0 hyperparameters from the raw optimizer defaults.
+        # These are NOT in _shard_to_optgroup (which only carries structural
+        # metadata: n_attention_heads, is_vector).  lr is intentionally excluded
+        # here: it is read from self.optimizer.param_groups each step so that
+        # LR-scheduler updates are reflected correctly.
+        self._adam0_beta1: float = optimizer.defaults.get('beta1', 0.9)
+        self._adam0_eps: float   = optimizer.defaults.get('eps', 1e-8)
+        self._adam0_wd: float    = optimizer.defaults.get('weight_decay', 0.0)
+        self._adam0_init_lr: float = optimizer.defaults.get('lr', 1e-3)
 
     # ── M2: EMA fold ──────────────────────────────────────────────────────────
 
@@ -638,7 +631,7 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
                         .float()
                         .reshape(shard_main_param.shape)
                     )
-                    beta1 = self._shard_to_optgroup.get(id(shard_main_param), {}).get("beta1", 0.9)
+                    beta1 = self._shard_to_optgroup.get(id(shard_main_param), {}).get("beta1", self._adam0_beta1)
 
                     if shard_main_param.grad is not None:
                         shard_main_param.grad.data.mul_(beta1).add_(new_grad)
@@ -677,18 +670,20 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
 
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
-        """Apply Adam0 update on shards, copy back to model params, all-gather."""
+        """Apply Adam0 update on shards, copy back to model params, all-gather.
+
+        start_param_sync is called unconditionally; the bucket-group's
+        implementation reads ddp_config.overlap_param_gather and chooses sync vs
+        async dispatch internally.  Skipping the call when overlap_param_gather=True
+        would leave no handle for the forward pre-hook to wait on, and the next
+        iteration would consume stale (un-gathered) sharded params.
+        """
         if not self.is_stub_optimizer:
             self._adam0_step()
             self._copy_main_params_to_model_params()
 
-        # Synchronous all-gather (mirrors DistributedOptimizer.step_with_ready_grads).
-        if self.ddp_config.use_megatron_fsdp:
-            for model_chunk in self.model_chunks:
-                model_chunk.start_param_sync()
-        elif not self.ddp_config.overlap_param_gather:
-            for model_chunk in self.model_chunks:
-                model_chunk.start_param_sync()
+        for model_chunk in self.model_chunks:
+            model_chunk.start_param_sync()
 
         return True
 
@@ -783,21 +778,55 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
             _restore_ema(self.shard_fp32_from_float16_groups,
                          ema.get('float16', []))
 
+    def sharded_state_dict(self, *args, **kwargs):
+        """Distributed-checkpoint format is not yet supported for Adam0 FSDP.
+
+        MCore's DistributedOptimizer.sharded_state_dict offers 4+ sharding
+        formats (`dp_reshardable`, `fully_reshardable`, `fully_sharded_model_space`,
+        `fsdp_dtensor`), each requiring careful integration with the Adam0
+        EMA-in-shard-grad layout.  The positional state_dict() this class
+        already provides supports resume within the same DP/TP/PP layout; for
+        layout changes (resharding), see item #4 in docs/ADAM0_INTEGRATION.md.
+        """
+        raise NotImplementedError(
+            "Adam0DistributedOptimizer does not yet support MCore distributed-checkpoint "
+            "format. Use state_dict()/load_state_dict() with a matching DP/TP/PP "
+            "layout; see docs/ADAM0_INTEGRATION.md item #4 for the implementation "
+            "path."
+        )
+
     @torch.no_grad()
     def _adam0_update_groups(self, model_groups, shard_groups) -> None:
+        # Build shard_param → param_group lookup once per call so we can read
+        # the LR that the scheduler has already written into param_groups['lr'].
+        _sp_to_pg: dict[int, dict] = {
+            id(p): pg
+            for pg in self.optimizer.param_groups
+            for p in pg['params']
+        }
         for model_group, shard_group in zip(model_groups, shard_groups):
-            last_weight_grad_shard: torch.Tensor | None = None
+            last_weight_d_out_local: int | None = None
             for model_param, shard_param in zip(model_group, shard_group):
                 if shard_param.grad is None:
                     continue
 
-                og       = self._shard_to_optgroup.get(id(shard_param), {})
-                beta1    = og.get("beta1",            0.9)
-                eps      = og.get("eps",              1e-8)
-                lr       = og.get("lr",               1e-3)  # updated by scheduler
-                n_heads  = og.get("n_attention_heads", 1)
-                wd       = og.get("weight_decay",      0.0)
-                is_vec   = og.get("is_vector",         False)
+                # Structural metadata (n_attention_heads, is_vector) and optional per-group
+                # overrides from Adam0 groups.  In real training, build_adam0_param_groups
+                # does NOT add lr/beta1/eps/weight_decay to these dicts, so og.get() falls
+                # back to the stored defaults.  In unit tests the mock injects full group
+                # dicts (including beta1), so per-group overrides are honoured.
+                og      = self._shard_to_optgroup.get(id(shard_param), {})
+                n_heads = og.get("n_attention_heads", 1)
+                is_vec  = og.get("is_vector", False)
+                beta1   = og.get("beta1",        self._adam0_beta1)
+                eps     = og.get("eps",          self._adam0_eps)
+                wd      = og.get("weight_decay", self._adam0_wd)
+
+                # lr: read from optimizer.param_groups so LR-scheduler updates are
+                # reflected.  Falls back to the stored init lr if the shard param
+                # is not in param_groups (e.g. in unit-test mocks without real sharding).
+                pg  = _sp_to_pg.get(id(shard_param))
+                lr  = pg['lr'] if pg is not None else og.get("lr", self._adam0_init_lr)
 
                 state = self.optimizer.state.setdefault(shard_param, {})
                 state["step"] = state.get("step", 0) + 1
@@ -809,15 +838,27 @@ class Adam0DistributedOptimizer(DistributedOptimizer):
                 if model_param.ndim > 1 or is_vec:
                     d_out_global = model_param.shape[0]
                     d_in         = model_param.numel() // d_out_global
-                    d_out_local  = shard_param.grad.numel() // d_in
-                    last_weight_grad_shard = shard_param.grad.view(d_out_local, d_in)
-                    _adam0_step_2d(
-                        shard_param.data, shard_param.grad,
-                        model_param, n_heads, lr, beta1, eps, step,
-                    )
+                    # Trim any gradient-buffer alignment padding so numel is
+                    # divisible by d_in before reshaping to [d_out_local, d_in].
+                    n_valid     = (shard_param.grad.numel() // d_in) * d_in
+                    g_shard     = shard_param.grad.view(-1)[:n_valid]
+                    p_shard     = shard_param.data.view(-1)[:n_valid]
+                    d_out_local = n_valid // d_in
+                    # Remember the trimmed d_out_local so a following bias param
+                    # (which is paired with this weight) inherits the same size.
+                    last_weight_d_out_local = d_out_local
+                    _adam0_step_2d(p_shard, g_shard, model_param, n_heads, lr, beta1, eps, step)
                 else:
+                    # Trim 1D shard to match the paired weight's d_out_local
+                    # (strips MCore bucket-alignment padding).
+                    n_valid_1d = (
+                        last_weight_d_out_local
+                        if last_weight_d_out_local is not None
+                        else shard_param.grad.numel()
+                    )
+                    g_1d = shard_param.grad.view(-1)[:n_valid_1d]
+                    p_1d = shard_param.data.view(-1)[:n_valid_1d]
                     _adam0_step_1d(
-                        shard_param.data, shard_param.grad,
+                        p_1d, g_1d,
                         model_param.numel(), n_heads, lr, beta1, eps, step,
-                        weights_m_shard=last_weight_grad_shard,
                     )
