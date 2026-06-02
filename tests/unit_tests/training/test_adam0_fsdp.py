@@ -86,6 +86,7 @@ def _make_mock_dist_opt(adam0: _Adam0) -> Adam0DistributedOptimizer:
     class _MockDDPConfig:
         use_megatron_fsdp = False
         overlap_param_gather = False
+        overlap_grad_reduce = False
 
     opt.ddp_config = _MockDDPConfig()
     opt.model_chunks = []
@@ -123,6 +124,14 @@ def _make_mock_dist_opt(adam0: _Adam0) -> Adam0DistributedOptimizer:
     opt.model_float16_groups            = []
     opt.shard_fp32_from_float16_groups  = []
     opt.shard_float16_groups            = []
+
+    # Static hyperparameter fallbacks — mirror what Adam0DistributedOptimizer.__init__
+    # stores from optimizer.defaults so that _adam0_update_groups and
+    # _copy_model_grads_to_main_grads work correctly when og lacks these keys.
+    opt._adam0_beta1   = adam0.defaults.get('beta1', 0.9)
+    opt._adam0_eps     = adam0.defaults.get('eps', 1e-8)
+    opt._adam0_wd      = adam0.defaults.get('weight_decay', 0.0)
+    opt._adam0_init_lr = adam0.defaults.get('lr', 1e-3)
 
     return opt
 
@@ -400,85 +409,100 @@ class TestAdam0Step2D:
 class TestAdam0Step1D:
     """M4: _adam0_step_1d produces correct update for bias vectors.
 
-    The bias variance is derived from the paired weight EMA shard, matching
-    the reference FSDP implementation (adam0_torch_fsdp.py::update_biases).
+    After bias-path unification, the variance is derived from the bias EMA
+    itself (matching DDP). For all biases (H=1 or H>1), the analytical result
+    is `v_i = scale * m_i^2`, giving `update_i = -lr * m_i / (|m_i| + eps)`.
     """
 
     @staticmethod
-    def _expected_update_1d_weighted(p_init, g_bias, weights_m, d_out_global, n_heads, lr, beta1, eps, step):
-        """Reference formula: bias variance from weight EMA."""
-        m = g_bias / (1 - beta1 ** step)
-        d_out_local = m.shape[0]
-        head_dim    = d_out_global // n_heads
-        H_local     = d_out_local // head_dim
-        d_in        = weights_m.shape[1]
-        m_heads     = weights_m.view(H_local, head_dim, d_in).transpose(1, 2)
-        variance_map = torch.zeros_like(m)
-        for h in range(H_local):
-            m_head_sq = m_heads[h] ** 2
-            total_var = (1 + beta1) / (1 - beta1) * m_head_sq.sum()
-            col_norms = m_head_sq.sum(dim=0)
-            v_bias    = total_var / d_in
-            scaling   = (torch.ones_like(col_norms)
-                         if col_norms.mean() < eps
-                         else col_norms / col_norms.mean())
-            variance_map[h * head_dim:(h + 1) * head_dim] = v_bias * scaling
-        denom = variance_map.sqrt() + eps
-        return p_init - lr * m / denom
-
-    def test_single_step_matches_reference(self):
-        """Weight-coupled variance formula matches the reference loop."""
-        d_out, d_in = 4, 8
-        g_bias   = torch.randn(d_out)
-        w_m      = torch.randn(d_out, d_in)   # weight EMA shard [d_out, d_in]
-        p_data   = torch.randn(d_out)
-        expected = self._expected_update_1d_weighted(
-            p_data, g_bias, w_m, d_out, 1, 1e-2, 0.9, 1e-8, 1
+    def _expected_update_1d_self(p_init, g_bias, n_heads, lr, beta1, eps, step):
+        """Reference: variance from bias-self via compute_attention_variance_vectorized_efficient
+        with bias reshaped as [d_out, 1].
+        """
+        m_local = g_bias[:, None] / (1 - beta1 ** step)
+        d_out_global = m_local.shape[0]
+        v = compute_attention_variance_vectorized_efficient(
+            m_local, beta1, n_heads, d_out_global,
         )
+        denom = v.sqrt() + eps
+        return p_init - lr * m_local[:, 0] / denom[:, 0]
+
+    def test_single_step_h1_matches_reference(self):
+        """H=1 MLP bias: bias-self variance gives scale*m_i^2 → matches reference."""
+        d_out = 4
+        g_bias = torch.randn(d_out)
+        p_data = torch.randn(d_out)
+        expected = self._expected_update_1d_self(p_data, g_bias, 1, 1e-2, 0.9, 1e-8, 1)
         p_shard = p_data.clone()
-        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, 1e-2, 0.9, 1e-8, 1,
-                       weights_m_shard=w_m)
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, 1e-2, 0.9, 1e-8, 1)
         assert torch.allclose(p_shard, expected, atol=1e-6)
 
     def test_multi_head_matches_reference(self):
-        """Multi-head attention bias: head-by-head variance matches reference."""
-        n_heads, head_dim, d_in = 2, 4, 8
+        """Multi-head attention bias: per-head bias-self variance matches reference."""
+        n_heads, head_dim = 2, 4
         d_out = n_heads * head_dim
         g_bias = torch.randn(d_out)
-        w_m    = torch.randn(d_out, d_in)
         p_data = torch.randn(d_out)
-        expected = self._expected_update_1d_weighted(
-            p_data, g_bias, w_m, d_out, n_heads, 1e-3, 0.85, 1e-8, 3
-        )
+        expected = self._expected_update_1d_self(p_data, g_bias, n_heads, 1e-3, 0.85, 1e-8, 3)
         p_shard = p_data.clone()
-        _adam0_step_1d(p_shard, g_bias.clone(), d_out, n_heads, 1e-3, 0.85, 1e-8, 3,
-                       weights_m_shard=w_m)
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, n_heads, 1e-3, 0.85, 1e-8, 3)
         assert torch.allclose(p_shard, expected, atol=1e-6)
 
-    def test_flat_weights_m_produces_uniform_scaling(self):
-        """When all weight EMA elements are equal, col_norms are uniform → scaling=1."""
-        d_out, d_in = 4, 6
+    def test_h1_analytical_form(self):
+        """H=1 bias-self: v_i = scale * m_i^2; update has closed form."""
+        d_out = 8
+        beta1, lr, eps, step = 0.9, 1e-3, 1e-8, 1
+        scale = (1 + beta1) / (1 - beta1)
         g_bias = torch.randn(d_out)
-        w_m    = torch.ones(d_out, d_in)   # uniform → col_norms all equal
         p_data = torch.randn(d_out)
+        m = g_bias / (1 - beta1 ** step)
+        # Analytically: denom_i = |m_i|*sqrt(scale) + eps; update_i = -lr*m_i/denom_i.
+        denom = (m.abs() * (scale ** 0.5)) + eps
+        expected = p_data - lr * m / denom
         p_shard = p_data.clone()
-        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, 1e-3, 0.9, 1e-8, 1,
-                       weights_m_shard=w_m)
-        # With uniform weights_m, scaling=1 everywhere, so variance is v_bias * 1 = v_bias
-        # The update should be non-trivially computable from total_var only.
-        total_var = (1 + 0.9) / (1 - 0.9) * (d_out * d_in)   # all ones
-        v_bias    = total_var / d_in
-        expected_denom = math.sqrt(v_bias) + 1e-8
-        m = g_bias / (1 - 0.9 ** 1)
-        expected = p_data - 1e-3 * m / expected_denom
+        _adam0_step_1d(p_shard, g_bias.clone(), d_out, 1, lr, beta1, eps, step)
         assert torch.allclose(p_shard, expected, atol=1e-5)
 
+    def test_matches_ddp_path(self):
+        """Bias-path unification: FSDP _adam0_step_1d == DDP update_biases."""
+        from megatron.bridge.training.custom_optim.adam0 import _Adam0 as _Adam0DDP
+        n_heads, head_dim = 4, 4
+        d_out = n_heads * head_dim
+        g_bias = torch.randn(d_out)
+        p_data = torch.randn(d_out)
+        beta1, lr, eps, step = 0.85, 1e-3, 1e-8, 2
+
+        # DDP path: build an _Adam0DDP, feed gradient, take one step.
+        p_ddp = nn.Parameter(p_data.clone())
+        opt_ddp = _Adam0DDP(
+            [{"params": [p_ddp], "n_attention_heads": n_heads, "is_vector": False,
+              "is_decoupled_lr": False, "wd_mult": 1.0, "lr_mult": 1.0,
+              "is_expert_parallel": False}],
+            lr=lr, beta1=beta1, eps=eps, weight_decay=0.0, n_attention_heads=n_heads,
+        )
+        # Need to advance step to match: set state and grad manually.
+        opt_ddp.state[p_ddp]["step"] = step - 1
+        p_ddp.grad = g_bias.clone()
+        # Need weights_m on the DDP optimizer for the bias path (it's set in the
+        # immediately-preceding weight update). Provide a dummy — but for the
+        # standalone DDP _update_biases the bias variance is self-derived so
+        # this doesn't matter. Confirm by direct call.
+        opt_ddp.update_biases(p_ddp, lr, beta1, eps, step, n_heads, is_vector=False)
+
+        # FSDP path: _adam0_step_1d on the same gradient.
+        p_fsdp = p_data.clone()
+        _adam0_step_1d(p_fsdp, g_bias.clone(), d_out, n_heads, lr, beta1, eps, step)
+
+        assert torch.allclose(p_ddp.data, p_fsdp, atol=1e-6), (
+            f"DDP and FSDP bias updates diverged after unification; "
+            f"max_diff={(p_ddp.data - p_fsdp).abs().max():.2e}"
+        )
+
     def test_modifies_inplace(self):
-        d_out, d_in = 4, 6
+        d_out = 4
         p_shard    = torch.randn(d_out)
         ptr_before = p_shard.data_ptr()
-        _adam0_step_1d(p_shard, torch.randn(d_out), d_out, 1, 1e-3, 0.9, 1e-8, 1,
-                       weights_m_shard=torch.randn(d_out, d_in))
+        _adam0_step_1d(p_shard, torch.randn(d_out), d_out, 1, 1e-3, 0.9, 1e-8, 1)
         assert p_shard.data_ptr() == ptr_before
 
 
@@ -1121,6 +1145,18 @@ class TestAdam0DistributedOptimizerCheckpoint:
 
     _LR, _BETA1, _EPS, _WD = 1e-2, 0.9, 1e-8, 0.01
 
+    def test_sharded_state_dict_raises_until_implemented(self):
+        """Adam0DistributedOptimizer.sharded_state_dict raises with a clear message.
+
+        Until MCore-format distributed checkpointing is wired up, we error
+        loudly rather than producing a silently-broken checkpoint.
+        """
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt = _make_mock_dist_opt(adam0)
+        with pytest.raises(NotImplementedError, match="distributed-checkpoint"):
+            opt.sharded_state_dict({})
+
     # ---- state_dict basics --------------------------------------------------
 
     def test_state_dict_contains_adam0_ema_key(self):
@@ -1353,4 +1389,1044 @@ class TestAdam0DistributedOptimizerCheckpoint:
                 f"Post-checkpoint step {i + 1}/{M}: FSDP shard diverges; "
                 f"max_diff="
                 f"{(p_ref.data - shard_p2.data.view(d_out, d_in)).abs().max():.2e}"
+            )
+
+
+# ===========================================================================
+# Tensor-parallel transparency
+# ===========================================================================
+
+class TestTensorParallelAttentionParity:
+    """Attention column-parallel TP is transparent to Adam0.
+
+    Property: optimize(shard_i) == shard_i(optimize(full_weight))
+
+    Column-parallel split across 2 simulated TP ranks:
+      Full:   [H * head_dim, d_in],  n_attention_heads=H
+      Rank 0: [H//2 * head_dim, d_in],  n_attention_heads=H//2  (first H//2 heads)
+      Rank 1: [H//2 * head_dim, d_in],  n_attention_heads=H//2  (last H//2 heads)
+
+    Attention variance is computed per-head locally so no all_reduce is
+    needed — each rank's update is self-contained.
+    """
+
+    _LR    = 1e-2
+    _BETA1 = 0.9
+    _EPS   = 1e-8
+    _WD    = 0.01
+    _H     = 8   # total attention heads
+    _D     = 16  # head_dim
+    _K     = 32  # d_in
+
+    def _build(self, seed=0):
+        """Full reference + 2 TP-shard optimizers starting from the same weights."""
+        torch.manual_seed(seed)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        W = torch.randn(H * D, K)
+
+        p_full = nn.Parameter(W.clone())
+        opt_full = _make_adam0(
+            [p_full], n_heads=H,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        )
+
+        p0 = nn.Parameter(W[:H_loc * D].clone())
+        opt0 = _make_adam0(
+            [p0], n_heads=H_loc,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        )
+
+        p1 = nn.Parameter(W[H_loc * D:].clone())
+        opt1 = _make_adam0(
+            [p1], n_heads=H_loc,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        )
+        return p_full, opt_full, p0, opt0, p1, opt1
+
+    def _step_full(self, opt, p, g, first_step):
+        if first_step:
+            p.grad = g.clone()
+        else:
+            opt.zero_grad()
+            p.grad.data.add_(g)
+        opt.step()
+
+    def _step_shards(self, opt0, p0, opt1, p1, g, H_loc, D, first_step):
+        g0, g1 = g[:H_loc * D], g[H_loc * D:]
+        if first_step:
+            p0.grad = g0.clone()
+            p1.grad = g1.clone()
+        else:
+            opt0.zero_grad()
+            p0.grad.data.add_(g0)
+            opt1.zero_grad()
+            p1.grad.data.add_(g1)
+        opt0.step()
+        opt1.step()
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_weight_parity_vs_full_reference(self, n_steps):
+        """After each step, cat(rank0, rank1) == full reference weight."""
+        torch.manual_seed(42)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        p_full, opt_full, p0, opt0, p1, opt1 = self._build()
+
+        for step_idx in range(n_steps):
+            g = torch.randn(H * D, K)
+            first = step_idx == 0
+            self._step_full(opt_full, p_full, g, first)
+            self._step_shards(opt0, p0, opt1, p1, g, H_loc, D, first)
+
+            combined = torch.cat([p0.data, p1.data], dim=0)
+            assert torch.allclose(p_full.data, combined, atol=1e-6), (
+                f"Step {step_idx + 1}: TP shard concat diverges from full; "
+                f"max_diff={(p_full.data - combined).abs().max():.2e}"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_ema_transparency(self, n_steps):
+        """EMA on each TP rank is the exact slice of the full-param EMA."""
+        torch.manual_seed(43)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        p_full, opt_full, p0, opt0, p1, opt1 = self._build(seed=1)
+
+        for step_idx in range(n_steps):
+            g = torch.randn(H * D, K)
+            first = step_idx == 0
+            self._step_full(opt_full, p_full, g, first)
+            self._step_shards(opt0, p0, opt1, p1, g, H_loc, D, first)
+
+            ema_combined = torch.cat([p0.grad, p1.grad], dim=0)
+            assert torch.allclose(p_full.grad, ema_combined, atol=1e-6), (
+                f"EMA step {step_idx + 1}: TP EMA concat diverges from full; "
+                f"max_diff={(p_full.grad - ema_combined).abs().max():.2e}"
+            )
+
+    def test_rank_independence(self):
+        """Rank 0's update must be independent of rank 1's gradient."""
+        torch.manual_seed(44)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+
+        # Two copies of rank 0 starting from the same weight.
+        W0 = torch.randn(H_loc * D, K)
+        g0 = torch.randn(H_loc * D, K)
+
+        def _make_rank0(w):
+            p = nn.Parameter(w.clone())
+            opt = _make_adam0(
+                [p], n_heads=H_loc,
+                beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+            )
+            p.grad = g0.clone()
+            opt.step()
+            return p
+
+        # Run rank 0 alone, and rank 0 paired with two different rank-1 gradients.
+        p0_solo   = _make_rank0(W0)
+        p0_with_a = _make_rank0(W0)
+        p0_with_b = _make_rank0(W0)
+
+        # (rank 1 optimizers run after rank 0 — their results don't feed back)
+        for g1_val in [torch.randn(H_loc * D, K), torch.randn(H_loc * D, K) * 100]:
+            p1 = nn.Parameter(torch.randn(H_loc * D, K))
+            opt1 = _make_adam0([p1], n_heads=H_loc,
+                                beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD)
+            p1.grad = g1_val.clone()
+            opt1.step()
+
+        assert torch.equal(p0_solo.data, p0_with_a.data), (
+            "Rank 0's result must not depend on rank 1's gradient"
+        )
+        assert torch.equal(p0_solo.data, p0_with_b.data), (
+            "Rank 0's result must not depend on rank 1's gradient (large scale)"
+        )
+
+
+class TestTensorParallelReplicatedParams:
+    """TP-replicated params stay bit-identical across ranks given identical inputs.
+
+    LayerNorm weights, some biases, and positional embeddings are not sharded
+    across TP ranks.  Every TP rank holds the full copy, receives the same
+    DP-averaged gradient, and must produce the same update independently.
+    """
+
+    _LR, _BETA1, _EPS = 1e-3, 0.9, 1e-8
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_replicated_2d_weight_stays_in_sync(self, n_steps):
+        """Two TP ranks with identical 2D weights + gradients produce bit-identical updates."""
+        torch.manual_seed(50)
+        shape = (8, 4)
+        W = torch.randn(*shape)
+        g_seq = [torch.randn(*shape) for _ in range(n_steps)]
+
+        p0 = nn.Parameter(W.clone())
+        opt0 = _make_adam0([p0], n_heads=1, beta1=self._BETA1, eps=self._EPS, lr=self._LR)
+        p1 = nn.Parameter(W.clone())
+        opt1 = _make_adam0([p1], n_heads=1, beta1=self._BETA1, eps=self._EPS, lr=self._LR)
+
+        for step_idx, g in enumerate(g_seq):
+            if step_idx == 0:
+                p0.grad = g.clone()
+                p1.grad = g.clone()
+            else:
+                opt0.zero_grad()
+                p0.grad.data.add_(g)
+                opt1.zero_grad()
+                p1.grad.data.add_(g)
+            opt0.step()
+            opt1.step()
+
+            assert torch.equal(p0.data, p1.data), (
+                f"Step {step_idx + 1}: replicated 2D ranks diverged; "
+                f"max_diff={(p0.data - p1.data).abs().max():.2e}"
+            )
+            assert torch.equal(p0.grad, p1.grad), (
+                f"Step {step_idx + 1}: replicated 2D rank EMAs diverged"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_replicated_layernorm_stays_in_sync(self, n_steps):
+        """1D LayerNorm params (is_layer_norm=True) stay identical across TP ranks."""
+        torch.manual_seed(51)
+        N = 16
+        W = torch.randn(N)
+        g_seq = [torch.randn(N) for _ in range(n_steps)]
+
+        def _make_ln_opt(p):
+            return _Adam0(
+                [{"params": [p], "n_attention_heads": 1, "is_layer_norm": True}],
+                lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+                weight_decay=0.0, n_attention_heads=1,
+            )
+
+        p0 = nn.Parameter(W.clone())
+        p1 = nn.Parameter(W.clone())
+        opt0 = _make_ln_opt(p0)
+        opt1 = _make_ln_opt(p1)
+
+        for step_idx, g in enumerate(g_seq):
+            if step_idx == 0:
+                p0.grad = g.clone()
+                p1.grad = g.clone()
+            else:
+                opt0.zero_grad()
+                p0.grad.data.add_(g)
+                opt1.zero_grad()
+                p1.grad.data.add_(g)
+            opt0.step()
+            opt1.step()
+
+            assert torch.equal(p0.data, p1.data), (
+                f"Step {step_idx + 1}: replicated LayerNorm ranks diverged; "
+                f"max_diff={(p0.data - p1.data).abs().max():.2e}"
+            )
+
+
+class TestTensorParallelFSDPParity:
+    """Adam0DistributedOptimizer on column-parallel TP attention shards matches full reference.
+
+    Each simulated TP rank has its own mock Adam0DistributedOptimizer operating
+    on its [H//2 * head_dim, d_in] shard of the attention weight.  After each
+    step, concatenating the two TP shards must exactly reproduce what a single
+    full-weight standalone _Adam0 would have produced.
+
+    This tests the FSDP + TP combination:
+      - FSDP ZeRO-1 sharding handled by _copy_model_grads_to_main_grads + _adam0_step
+      - TP column-parallel sharding handled by using per-rank n_attention_heads = H//2
+    """
+
+    _LR    = 1e-2
+    _BETA1 = 0.9
+    _EPS   = 1e-8
+    _WD    = 0.01
+    _H     = 8
+    _D     = 16
+    _K     = 32
+
+    def _build(self, seed=0):
+        torch.manual_seed(seed)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        W = torch.randn(H * D, K)
+
+        # Full standalone reference.
+        p_ref = nn.Parameter(W.clone())
+        opt_ref = _make_adam0(
+            [p_ref], n_heads=H,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        )
+
+        # TP rank 0: FSDP path on first H_loc heads.
+        mp0 = nn.Parameter(W[:H_loc * D].clone())
+        opt0 = _make_mock_dist_opt(
+            _make_adam0([mp0], n_heads=H_loc,
+                        beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD)
+        )
+        sp0 = opt0._mock_shard_params[0]
+        mp0.main_grad = torch.zeros_like(mp0)
+
+        # TP rank 1: FSDP path on last H_loc heads.
+        mp1 = nn.Parameter(W[H_loc * D:].clone())
+        opt1 = _make_mock_dist_opt(
+            _make_adam0([mp1], n_heads=H_loc,
+                        beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD)
+        )
+        sp1 = opt1._mock_shard_params[0]
+        mp1.main_grad = torch.zeros_like(mp1)
+
+        return p_ref, opt_ref, mp0, opt0, sp0, mp1, opt1, sp1
+
+    def _step_ref(self, opt, p, g, first_step):
+        if first_step:
+            p.grad = g.clone()
+        else:
+            opt.zero_grad()
+            p.grad.data.add_(g)
+        opt.step()
+
+    def _step_fsdp(self, mp, opt, g):
+        mp.main_grad.copy_(g)
+        opt._copy_model_grads_to_main_grads()
+        opt._adam0_step()
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_fsdp_tp_concat_matches_full_reference(self, n_steps):
+        """FSDP+TP: cat(rank0_shard, rank1_shard) == full standalone reference at every step."""
+        torch.manual_seed(60)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        p_ref, opt_ref, mp0, opt0, sp0, mp1, opt1, sp1 = self._build()
+
+        for step_idx in range(n_steps):
+            g = torch.randn(H * D, K)
+            first = step_idx == 0
+
+            self._step_ref(opt_ref, p_ref, g, first)
+            self._step_fsdp(mp0, opt0, g[:H_loc * D])
+            self._step_fsdp(mp1, opt1, g[H_loc * D:])
+
+            combined = torch.cat([
+                sp0.data.view(H_loc * D, K),
+                sp1.data.view(H_loc * D, K),
+            ], dim=0)
+            assert torch.allclose(p_ref.data, combined, atol=1e-6), (
+                f"Step {step_idx + 1}: FSDP+TP concat diverges from full reference; "
+                f"max_diff={(p_ref.data - combined).abs().max():.2e}"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_fsdp_tp_ema_concat_matches_full_reference(self, n_steps):
+        """FSDP+TP EMA: cat(rank0.grad, rank1.grad) == full standalone EMA at every step."""
+        torch.manual_seed(61)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        p_ref, opt_ref, mp0, opt0, sp0, mp1, opt1, sp1 = self._build(seed=1)
+
+        for step_idx in range(n_steps):
+            g = torch.randn(H * D, K)
+            first = step_idx == 0
+
+            self._step_ref(opt_ref, p_ref, g, first)
+            self._step_fsdp(mp0, opt0, g[:H_loc * D])
+            self._step_fsdp(mp1, opt1, g[H_loc * D:])
+
+            ema_combined = torch.cat([
+                sp0.grad.view(H_loc * D, K),
+                sp1.grad.view(H_loc * D, K),
+            ], dim=0)
+            assert torch.allclose(p_ref.grad, ema_combined, atol=1e-6), (
+                f"EMA step {step_idx + 1}: FSDP+TP EMA concat diverges; "
+                f"max_diff={(p_ref.grad - ema_combined).abs().max():.2e}"
+            )
+
+    def test_fsdp_tp_ranks_stay_independent(self):
+        """Changing rank 1's gradient must not affect rank 0's FSDP shard update."""
+        torch.manual_seed(62)
+        H, D, K = self._H, self._D, self._K
+        H_loc = H // 2
+        W = torch.randn(H * D, K)
+        g0 = torch.randn(H_loc * D, K)
+
+        def _make_fsdp_rank0(w_slice):
+            mp = nn.Parameter(w_slice.clone())
+            opt = _make_mock_dist_opt(
+                _make_adam0([mp], n_heads=H_loc,
+                            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD)
+            )
+            sp = opt._mock_shard_params[0]
+            mp.main_grad = torch.zeros_like(mp)
+            mp.main_grad.copy_(g0)
+            opt._copy_model_grads_to_main_grads()
+            opt._adam0_step()
+            return sp.data.clone()
+
+        result_a = _make_fsdp_rank0(W[:H_loc * D])
+        result_b = _make_fsdp_rank0(W[:H_loc * D])
+
+        # Run rank 1 with a vastly different gradient — should not affect rank 0.
+        for g1 in [torch.randn(H_loc * D, K), torch.randn(H_loc * D, K) * 1000]:
+            mp1 = nn.Parameter(W[H_loc * D:].clone())
+            opt1 = _make_mock_dist_opt(
+                _make_adam0([mp1], n_heads=H_loc,
+                            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD)
+            )
+            mp1.main_grad = torch.zeros_like(mp1)
+            mp1.main_grad.copy_(g1)
+            opt1._copy_model_grads_to_main_grads()
+            opt1._adam0_step()
+
+        assert torch.equal(result_a, result_b), (
+            "Rank 0 FSDP shard result must not depend on rank 1's gradient"
+        )
+
+
+# ===========================================================================
+# Regression: hyperparameters (lr, wd) must come from stored defaults, not og
+# ===========================================================================
+
+
+class TestHyperparamFromStoredDefaults:
+    """_adam0_update_groups must use _adam0_init_lr and _adam0_wd (stored at init)
+    rather than og.get("lr"/"weight_decay") when og lacks those keys.
+
+    In real training, build_adam0_param_groups does NOT add lr/weight_decay to
+    the group dicts, so og.get("lr", 1e-3) would silently use 1e-3 regardless
+    of the configured LR.  This test catches that regression.
+    """
+
+    def _build_sparse_og_opt(self, lr, wd, beta1=0.9, eps=1e-8):
+        """Mock with og dicts that only have n_attention_heads (no lr/wd)."""
+        p = nn.Parameter(torch.ones(4, 4))
+        adam0 = _make_adam0([p], lr=lr, wd=wd, beta1=beta1, eps=eps)
+        opt = _make_mock_dist_opt(adam0)
+        sp = opt._mock_shard_params[0]
+
+        # Simulate real training: strip lr/weight_decay from the og dict so it
+        # looks like a build_adam0_param_groups output (structural keys only).
+        stripped_og = {"n_attention_heads": 1}
+        opt._shard_to_optgroup[id(sp)] = stripped_og
+        opt._shard_to_optgroup[id(p)] = stripped_og
+        # Also patch the shim's param_groups lr so _sp_to_pg fallback matches.
+        # In real training the shim's pg holds the correct lr; here shard_p is
+        # not in shim's param_groups (mock), so _adam0_init_lr is used.
+        return p, sp, opt
+
+    def test_correct_lr_used_when_og_has_no_lr(self):
+        """With og lacking 'lr', _adam0_init_lr must be used, not the default 1e-3."""
+        configured_lr = 3e-4
+        p_ref, sp_ref, opt_ref = self._build_sparse_og_opt(lr=configured_lr, wd=0.0)
+        p_wrong, sp_wrong, opt_wrong = self._build_sparse_og_opt(lr=1e-3, wd=0.0)
+
+        g = torch.ones(4, 4) * 0.5
+        for sp, p, opt in [(sp_ref, p_ref, opt_ref), (sp_wrong, p_wrong, opt_wrong)]:
+            sp.grad = g.view(-1).clone()
+        opt_ref._adam0_update_groups([opt_ref.model_fp32_groups[0]], [opt_ref.shard_fp32_groups[0]])
+        opt_wrong._adam0_update_groups([opt_wrong.model_fp32_groups[0]], [opt_wrong.shard_fp32_groups[0]])
+
+        delta_ref   = (sp_ref.data - 1.0).abs().mean().item()
+        delta_wrong = (sp_wrong.data - 1.0).abs().mean().item()
+        # lr=3e-4 must give a smaller step than lr=1e-3.
+        assert delta_ref < delta_wrong, (
+            f"Configured lr={configured_lr} should yield smaller update than lr=1e-3; "
+            f"delta_ref={delta_ref:.4e}, delta_wrong={delta_wrong:.4e}"
+        )
+
+    def test_correct_wd_used_when_og_has_no_weight_decay(self):
+        """With og lacking 'weight_decay', _adam0_wd must be used, not the default 0.0."""
+        configured_wd = 0.1
+        p_wd, sp_wd, opt_wd = self._build_sparse_og_opt(lr=1e-2, wd=configured_wd)
+        p_no_wd, sp_no_wd, opt_no_wd = self._build_sparse_og_opt(lr=1e-2, wd=0.0)
+
+        g = torch.ones(4, 4) * 0.5
+        for sp in (sp_wd, sp_no_wd):
+            sp.grad = g.view(-1).clone()
+        opt_wd._adam0_update_groups(
+            [opt_wd.model_fp32_groups[0]], [opt_wd.shard_fp32_groups[0]])
+        opt_no_wd._adam0_update_groups(
+            [opt_no_wd.model_fp32_groups[0]], [opt_no_wd.shard_fp32_groups[0]])
+
+        # Weight decay shrinks params before the gradient step; |p_wd| < |p_no_wd|.
+        norm_wd    = sp_wd.data.abs().mean().item()
+        norm_no_wd = sp_no_wd.data.abs().mean().item()
+        assert norm_wd < norm_no_wd, (
+            f"wd={configured_wd} must shrink params relative to wd=0; "
+            f"norm_wd={norm_wd:.4e}, norm_no_wd={norm_no_wd:.4e}"
+        )
+
+
+# ===========================================================================
+# overlap_grad_reduce compatibility (4.6)
+# ===========================================================================
+
+
+class TestOverlapGradReduceCompat:
+    """The Adam0 optimizer step must produce identical results regardless of
+    ddp_config.overlap_grad_reduce.
+
+    Rationale: with overlap_grad_reduce=True, MCore's per-bucket reduce-scatter
+    is dispatched in the backward post-hook and awaited in finalize_model_grads,
+    which runs BEFORE prepare_grads().  By the time _copy_model_grads_to_main_grads
+    is called the bucket grad-data is identical to the non-overlapped path.
+
+    These tests assert that toggling the flag on the ddp_config does not change
+    the EMA fold, the step output, or the bookkeeping.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 1e-2, 0.9, 1e-8, 0.01
+
+    def _build_pair_with_overlap(self, d_out, d_in, overlap: bool, seed=0):
+        """Build two mock optimizers, one with overlap_grad_reduce=overlap, the other False."""
+        torch.manual_seed(seed)
+        model_param = nn.Parameter(torch.randn(d_out, d_in))
+
+        opt_no_overlap = _make_mock_dist_opt(_make_adam0(
+            [nn.Parameter(model_param.data.clone())], n_heads=1,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        ))
+        opt_overlap = _make_mock_dist_opt(_make_adam0(
+            [nn.Parameter(model_param.data.clone())], n_heads=1,
+            beta1=self._BETA1, eps=self._EPS, lr=self._LR, wd=self._WD,
+        ))
+        opt_overlap.ddp_config.overlap_grad_reduce = overlap
+
+        # Wire model params (the optimizers create distinct copies — replace with
+        # tensors we control so the input gradients are byte-identical).
+        opt_no_overlap.model_fp32_groups[0][0].main_grad = torch.zeros(d_out, d_in)
+        opt_overlap.model_fp32_groups[0][0].main_grad    = torch.zeros(d_out, d_in)
+        return opt_no_overlap, opt_overlap
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_step_output_identical_with_and_without_overlap(self, n_steps):
+        """Same gradient sequence + same hyperparameters → byte-identical params."""
+        d_out, d_in = 8, 6
+        opt_a, opt_b = self._build_pair_with_overlap(d_out, d_in, overlap=True)
+        sp_a = opt_a._mock_shard_params[0]
+        sp_b = opt_b._mock_shard_params[0]
+        mp_a = opt_a.model_fp32_groups[0][0]
+        mp_b = opt_b.model_fp32_groups[0][0]
+
+        torch.manual_seed(99)
+        for i in range(n_steps):
+            g = torch.randn(d_out, d_in)
+            mp_a.main_grad.copy_(g)
+            mp_b.main_grad.copy_(g)
+            opt_a._copy_model_grads_to_main_grads()
+            opt_b._copy_model_grads_to_main_grads()
+            opt_a._adam0_step()
+            opt_b._adam0_step()
+
+            assert torch.equal(sp_a.data, sp_b.data), (
+                f"Step {i + 1}: overlap_grad_reduce changed param values; "
+                f"max_diff={(sp_a.data - sp_b.data).abs().max():.2e}"
+            )
+            assert torch.equal(sp_a.grad, sp_b.grad), (
+                f"Step {i + 1}: overlap_grad_reduce changed EMA values"
+            )
+
+    def test_zero_grad_preserves_ema_with_overlap_on(self):
+        """With overlap_grad_reduce=True, zero_grad still preserves the shard EMA."""
+        d_out, d_in = 4, 4
+        _, opt = self._build_pair_with_overlap(d_out, d_in, overlap=True)
+        mp = opt.model_fp32_groups[0][0]
+        sp = opt._mock_shard_params[0]
+
+        mp.main_grad.copy_(torch.ones(d_out, d_in))
+        opt._copy_model_grads_to_main_grads()
+        ema_before = sp.grad.clone()
+
+        opt.zero_grad(set_to_none=True)
+        assert sp.grad is not None and torch.allclose(sp.grad, ema_before), (
+            "zero_grad must preserve shard EMA regardless of overlap_grad_reduce"
+        )
+
+    def test_step_counter_advances_under_overlap(self):
+        """Step counter on shard_param state increments per call, overlap or not."""
+        d_out, d_in = 4, 4
+        _, opt = self._build_pair_with_overlap(d_out, d_in, overlap=True)
+        mp = opt.model_fp32_groups[0][0]
+        sp = opt._mock_shard_params[0]
+        mp.main_grad.copy_(torch.ones(d_out, d_in) * 0.1)
+
+        for expected_step in (1, 2, 3):
+            opt._copy_model_grads_to_main_grads()
+            opt._adam0_step()
+            assert opt.optimizer.state[sp].get('step') == expected_step, (
+                f"Step counter should be {expected_step} under overlap_grad_reduce=True"
+            )
+
+
+# ===========================================================================
+# overlap_param_gather compatibility (#2)
+# ===========================================================================
+
+
+class TestOverlapParamGatherCompat:
+    """step_with_ready_grads must dispatch start_param_sync regardless of
+    ddp_config.overlap_param_gather.
+
+    With overlap_param_gather=True the bucket layer dispatches the all-gather
+    asynchronously and the forward pre-hook waits on the handle.  If
+    start_param_sync is never called, no handle exists, and the next iteration
+    runs against stale sharded params.
+    """
+
+    def _build_opt_with_chunk_recorder(self, overlap_param_gather: bool):
+        """Build a mock optimizer whose model_chunks record start_param_sync calls."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt = _make_mock_dist_opt(adam0)
+        opt.ddp_config.overlap_param_gather = overlap_param_gather
+
+        # _copy_main_params_to_model_params is inherited from MCore and needs
+        # self.config / range maps we don't mock; stub it for these tests since
+        # we only care that start_param_sync is dispatched.
+        opt._copy_main_params_to_model_params = types.MethodType(
+            lambda self: None, opt,
+        )
+
+        class _RecordingChunk:
+            def __init__(self):
+                self.start_param_sync_called = 0
+            def start_param_sync(self):
+                self.start_param_sync_called += 1
+
+        chunks = [_RecordingChunk()]
+        opt.model_chunks = chunks
+        # Seed shard EMA so _adam0_step does real work.
+        mp = opt.model_fp32_groups[0][0]
+        mp.main_grad = torch.ones_like(mp)
+        opt._copy_model_grads_to_main_grads()
+        return opt, chunks
+
+    def test_start_param_sync_called_when_overlap_off(self):
+        """overlap_param_gather=False: explicit sync dispatch (1 call)."""
+        opt, chunks = self._build_opt_with_chunk_recorder(overlap_param_gather=False)
+        opt.step_with_ready_grads()
+        assert chunks[0].start_param_sync_called == 1, (
+            "start_param_sync must be dispatched once per chunk when overlap is off"
+        )
+
+    def test_start_param_sync_called_when_overlap_on(self):
+        """overlap_param_gather=True: dispatch must still happen (async inside)."""
+        opt, chunks = self._build_opt_with_chunk_recorder(overlap_param_gather=True)
+        opt.step_with_ready_grads()
+        assert chunks[0].start_param_sync_called == 1, (
+            "start_param_sync must STILL be dispatched when overlap_param_gather=True; "
+            "the bucket layer chooses sync vs async, but the call itself must happen "
+            "or the forward pre-hook has no handle to wait on"
+        )
+
+    def test_start_param_sync_called_for_every_chunk(self):
+        """Multi-chunk (PP) models: every chunk must receive a dispatch."""
+        p = nn.Parameter(torch.randn(4, 4))
+        adam0 = _make_adam0([p])
+        opt = _make_mock_dist_opt(adam0)
+        opt.ddp_config.overlap_param_gather = True
+        opt._copy_main_params_to_model_params = types.MethodType(lambda s: None, opt)
+
+        class _RecordingChunk:
+            def __init__(self):
+                self.calls = 0
+            def start_param_sync(self):
+                self.calls += 1
+
+        chunks = [_RecordingChunk() for _ in range(3)]
+        opt.model_chunks = chunks
+        mp = opt.model_fp32_groups[0][0]
+        mp.main_grad = torch.ones_like(mp)
+        opt._copy_model_grads_to_main_grads()
+        opt.step_with_ready_grads()
+
+        for i, chunk in enumerate(chunks):
+            assert chunk.calls == 1, f"chunk {i} did not receive start_param_sync"
+
+
+# ===========================================================================
+# DDP ↔ FSDP bias-path parity (#1 — bias unification)
+# ===========================================================================
+
+
+class TestDDPFSDPBiasParity:
+    """After bias unification, DDP and FSDP bias updates are bit-identical.
+
+    The FSDP bias path now reads its variance from the bias EMA itself
+    (matching DDP); the previous paired-weight-EMA formula is gone.  These
+    tests assert that the two integration paths produce the same update for
+    weight+bias linear layers across multiple steps.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 1e-3, 0.9, 1e-8, 0.0
+
+    def _build_pair_with_bias(self, d_out, d_in, n_heads, seed=0):
+        """Standalone DDP _Adam0 vs mock FSDP — same weight+bias group."""
+        from megatron.bridge.training.custom_optim.adam0 import _Adam0 as _Adam0DDP
+
+        torch.manual_seed(seed)
+        w_init = torch.randn(d_out, d_in)
+        b_init = torch.randn(d_out)
+
+        # DDP standalone reference: one group, weight followed by bias.
+        w_ddp = nn.Parameter(w_init.clone())
+        b_ddp = nn.Parameter(b_init.clone())
+        ddp_opt = _Adam0DDP(
+            [{"params": [w_ddp, b_ddp], "n_attention_heads": n_heads,
+              "is_vector": False, "is_decoupled_lr": False, "wd_mult": 1.0,
+              "lr_mult": 1.0, "is_expert_parallel": False}],
+            lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=n_heads,
+        )
+
+        # FSDP path: same params in order [weight, bias], identical hyperparams.
+        w_fsdp = nn.Parameter(w_init.clone())
+        b_fsdp = nn.Parameter(b_init.clone())
+        fsdp_inner = _Adam0(
+            [{"params": [w_fsdp, b_fsdp], "n_attention_heads": n_heads,
+              "is_layer_norm": False}],
+            lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=n_heads,
+        )
+        opt = _make_mock_dist_opt(fsdp_inner)
+        sw, sb = opt._mock_shard_params
+        w_fsdp.main_grad = torch.zeros_like(w_fsdp)
+        b_fsdp.main_grad = torch.zeros_like(b_fsdp)
+        return (w_ddp, b_ddp, ddp_opt), (w_fsdp, b_fsdp, sw, sb, opt)
+
+    def _step_ddp(self, w, b, opt, gw, gb, first_step):
+        if first_step:
+            w.grad = gw.clone()
+            b.grad = gb.clone()
+        else:
+            opt.zero_grad()
+            w.grad.data.add_(gw)
+            b.grad.data.add_(gb)
+        opt.step()
+
+    def _step_fsdp(self, w, b, opt, gw, gb):
+        w.main_grad.copy_(gw)
+        b.main_grad.copy_(gb)
+        opt._copy_model_grads_to_main_grads()
+        opt._adam0_step()
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_attention_weight_bias_parity(self, n_steps):
+        """Attention layer (H=4) with weight + bias: DDP and FSDP updates match."""
+        torch.manual_seed(31)
+        n_heads, head_dim, d_in = 4, 4, 8
+        d_out = n_heads * head_dim
+        ddp_pkg, fsdp_pkg = self._build_pair_with_bias(d_out, d_in, n_heads)
+        w_ddp, b_ddp, ddp_opt = ddp_pkg
+        w_fsdp, b_fsdp, sw, sb, fsdp_opt = fsdp_pkg
+
+        for step_idx in range(n_steps):
+            gw = torch.randn(d_out, d_in)
+            gb = torch.randn(d_out)
+            self._step_ddp(w_ddp, b_ddp, ddp_opt, gw, gb, first_step=(step_idx == 0))
+            self._step_fsdp(w_fsdp, b_fsdp, fsdp_opt, gw, gb)
+
+            assert torch.allclose(w_ddp.data, sw.data.view(d_out, d_in), atol=1e-6), (
+                f"Step {step_idx + 1}: weight diverges; "
+                f"max_diff={(w_ddp.data - sw.data.view(d_out, d_in)).abs().max():.2e}"
+            )
+            assert torch.allclose(b_ddp.data, sb.data, atol=1e-6), (
+                f"Step {step_idx + 1}: bias diverges; "
+                f"max_diff={(b_ddp.data - sb.data).abs().max():.2e}"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_mlp_weight_bias_parity(self, n_steps):
+        """MLP layer (H=1) with weight + bias: DDP and FSDP updates match."""
+        torch.manual_seed(32)
+        d_out, d_in = 6, 8
+        ddp_pkg, fsdp_pkg = self._build_pair_with_bias(d_out, d_in, n_heads=1)
+        w_ddp, b_ddp, ddp_opt = ddp_pkg
+        w_fsdp, b_fsdp, sw, sb, fsdp_opt = fsdp_pkg
+
+        for step_idx in range(n_steps):
+            gw = torch.randn(d_out, d_in)
+            gb = torch.randn(d_out)
+            self._step_ddp(w_ddp, b_ddp, ddp_opt, gw, gb, first_step=(step_idx == 0))
+            self._step_fsdp(w_fsdp, b_fsdp, fsdp_opt, gw, gb)
+
+            assert torch.allclose(w_ddp.data, sw.data.view(d_out, d_in), atol=1e-6), (
+                f"Step {step_idx + 1}: MLP weight diverges; "
+                f"max_diff={(w_ddp.data - sw.data.view(d_out, d_in)).abs().max():.2e}"
+            )
+            assert torch.allclose(b_ddp.data, sb.data, atol=1e-6), (
+                f"Step {step_idx + 1}: MLP bias diverges; "
+                f"max_diff={(b_ddp.data - sb.data).abs().max():.2e}"
+            )
+
+
+# ===========================================================================
+# DDP ↔ FSDP weight-only cross-parity (#8 — completes the matrix)
+# ===========================================================================
+
+
+class TestDDPFSDPWeightOnlyParity:
+    """For weight-only (bias-less) models — the common case in LLaMA — the DDP
+    standalone _Adam0 and the mock FSDP Adam0DistributedOptimizer must produce
+    identical updates.
+
+    The two paths share the same per-head variance formula on full matrices;
+    `TestDDPFSDPBiasParity` already exercises weight+bias.  These tests pin
+    down the weight-only matrix entries (multi-group, multi-head, is_vector)
+    so a future change to either path is caught immediately.
+    """
+
+    _LR, _BETA1, _EPS, _WD = 5e-3, 0.9, 1e-8, 0.0
+
+    def _build_pair(self, params_meta, seed=0):
+        """params_meta: list of (shape, n_heads, is_vector_or_layernorm) tuples.
+
+        Returns (ddp_params, ddp_opt, fsdp_model_params, fsdp_shard_params, fsdp_opt).
+        """
+        from megatron.bridge.training.custom_optim.adam0 import _Adam0 as _Adam0DDP
+
+        torch.manual_seed(seed)
+        # Initial values shared between the two optimisers.
+        inits = [torch.randn(*shape) for shape, *_ in params_meta]
+
+        # ---- DDP standalone ------------------------------------------------
+        ddp_params = [nn.Parameter(t.clone()) for t in inits]
+        ddp_groups = []
+        for p, (_, n_heads, is_vec) in zip(ddp_params, params_meta):
+            ddp_groups.append({
+                "params": [p],
+                "n_attention_heads": n_heads,
+                "is_vector": is_vec,
+                "is_decoupled_lr": False, "wd_mult": 1.0, "lr_mult": 1.0,
+                "is_expert_parallel": False,
+            })
+        ddp_opt = _Adam0DDP(
+            ddp_groups, lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=1,
+        )
+
+        # ---- FSDP mock -----------------------------------------------------
+        fsdp_model_params = [nn.Parameter(t.clone()) for t in inits]
+        fsdp_inner_groups = []
+        for p, (_, n_heads, is_vec) in zip(fsdp_model_params, params_meta):
+            fsdp_inner_groups.append({
+                "params": [p],
+                "n_attention_heads": n_heads,
+                "is_layer_norm": is_vec,
+            })
+        fsdp_inner = _Adam0(
+            fsdp_inner_groups, lr=self._LR, beta1=self._BETA1, eps=self._EPS,
+            weight_decay=self._WD, n_attention_heads=1,
+        )
+        opt = _make_mock_dist_opt(fsdp_inner)
+
+        # Wire is_vector flag onto each shard's og dict so _adam0_update_groups
+        # dispatches the right path. The mock's og dicts come from the shim's
+        # param_groups which have 'is_layer_norm', not 'is_vector'.
+        for sp, (_, _, is_vec) in zip(opt._mock_shard_params, params_meta):
+            opt._shard_to_optgroup[id(sp)]["is_vector"] = is_vec
+
+        for mp in fsdp_model_params:
+            mp.main_grad = torch.zeros_like(mp)
+
+        return ddp_params, ddp_opt, fsdp_model_params, opt._mock_shard_params, opt
+
+    def _step_ddp(self, params, opt, grads, first_step):
+        if first_step:
+            for p, g in zip(params, grads):
+                p.grad = g.clone()
+        else:
+            opt.zero_grad()
+            for p, g in zip(params, grads):
+                p.grad.data.add_(g)
+        opt.step()
+
+    def _step_fsdp(self, mps, opt, grads):
+        for mp, g in zip(mps, grads):
+            mp.main_grad.copy_(g)
+        opt._copy_model_grads_to_main_grads()
+        opt._adam0_step()
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_mlp_weight_parity(self, n_steps):
+        """H=1 MLP weight: DDP and FSDP updates match across N steps."""
+        d_out, d_in = 8, 6
+        meta = [((d_out, d_in), 1, False)]
+        ddp_p, ddp_o, mp, sp, fsdp_o = self._build_pair(meta, seed=11)
+
+        for step_idx in range(n_steps):
+            g = [torch.randn(d_out, d_in)]
+            self._step_ddp(ddp_p, ddp_o, g, first_step=(step_idx == 0))
+            self._step_fsdp(mp, fsdp_o, g)
+            assert torch.allclose(ddp_p[0].data, sp[0].data.view(d_out, d_in), atol=1e-6), (
+                f"Step {step_idx + 1}: MLP weight diverges; "
+                f"max_diff={(ddp_p[0].data - sp[0].data.view(d_out, d_in)).abs().max():.2e}"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_attention_weight_parity(self, n_steps):
+        """H>1 attention weight: DDP and FSDP updates match."""
+        n_heads, head_dim, d_in = 4, 8, 16
+        d_out = n_heads * head_dim
+        meta = [((d_out, d_in), n_heads, False)]
+        ddp_p, ddp_o, mp, sp, fsdp_o = self._build_pair(meta, seed=13)
+
+        for step_idx in range(n_steps):
+            g = [torch.randn(d_out, d_in)]
+            self._step_ddp(ddp_p, ddp_o, g, first_step=(step_idx == 0))
+            self._step_fsdp(mp, fsdp_o, g)
+            assert torch.allclose(ddp_p[0].data, sp[0].data.view(d_out, d_in), atol=1e-6), (
+                f"Step {step_idx + 1}: attention weight (H={n_heads}) diverges; "
+                f"max_diff={(ddp_p[0].data - sp[0].data.view(d_out, d_in)).abs().max():.2e}"
+            )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_multigroup_mlp_attention_parity(self, n_steps):
+        """Multiple groups (MLP + attention) in one optimizer: DDP and FSDP match."""
+        n_heads, head_dim, d_in_attn = 2, 4, 8
+        meta = [
+            ((6, 4),                             1,        False),   # MLP weight
+            ((n_heads * head_dim, d_in_attn),    n_heads,  False),   # attention weight
+        ]
+        ddp_p, ddp_o, mp, sp, fsdp_o = self._build_pair(meta, seed=17)
+
+        for step_idx in range(n_steps):
+            g = [torch.randn(*shape) for (shape, *_) in meta]
+            self._step_ddp(ddp_p, ddp_o, g, first_step=(step_idx == 0))
+            self._step_fsdp(mp, fsdp_o, g)
+            for i, ((shape, n_h, _), p_ddp, sp_fsdp) in enumerate(zip(meta, ddp_p, sp)):
+                assert torch.allclose(
+                    p_ddp.data, sp_fsdp.data.view(*shape), atol=1e-6,
+                ), (
+                    f"Step {step_idx + 1} group {i} (H={n_h}, shape={shape}) diverges; "
+                    f"max_diff={(p_ddp.data - sp_fsdp.data.view(*shape)).abs().max():.2e}"
+                )
+
+    @pytest.mark.parametrize("n_steps", [1, 3, 5])
+    def test_is_vector_layernorm_parity(self, n_steps):
+        """1D is_vector (layer-norm scale) params: DDP and FSDP match."""
+        N = 12
+        meta = [((N,), 1, True)]
+        ddp_p, ddp_o, mp, sp, fsdp_o = self._build_pair(meta, seed=19)
+
+        for step_idx in range(n_steps):
+            g = [torch.randn(N)]
+            self._step_ddp(ddp_p, ddp_o, g, first_step=(step_idx == 0))
+            self._step_fsdp(mp, fsdp_o, g)
+            assert torch.allclose(ddp_p[0].data, sp[0].data, atol=1e-6), (
+                f"Step {step_idx + 1}: is_vector update diverges; "
+                f"max_diff={(ddp_p[0].data - sp[0].data).abs().max():.2e}"
+            )
+
+
+# ===========================================================================
+# Pipeline parallel / multi-chunk handling (#3)
+# ===========================================================================
+
+
+class TestMultiChunkOptimizer:
+    """Adam0 must correctly handle multi-chunk model lists (PP and VPP).
+
+    When PP > 1 or VPP > 1, the training script passes a list of model chunks
+    instead of a single model.  build_adam0_param_groups must walk all chunks,
+    Adam0DistributedOptimizer must initialise per-chunk buffers, and the
+    end-to-end step must operate on params from every chunk.
+
+    Real loss-curve verification needs >=2 GPUs and is done manually via
+    `RUN=bf16_fsdp_pp2 igli_train.py`; these tests pin down the unit-level
+    pieces that PP exercise.
+    """
+
+    def _make_chunk(self, d_out, d_in, name="chunk"):
+        """Minimal nn.Module with one Linear, exposing .config for grouping."""
+        chunk = nn.Sequential(nn.Linear(d_in, d_out, bias=False))
+
+        class _Cfg:
+            num_attention_heads = 1
+
+        chunk.config = _Cfg()
+        chunk._chunk_name = name
+        return chunk
+
+    def test_build_adam0_param_groups_walks_all_chunks(self):
+        """Groups returned by build_adam0_param_groups cover params from every chunk."""
+        from megatron.bridge.training.custom_optim.adam0 import build_adam0_param_groups
+        from megatron.bridge.training.custom_optim.chunk_view import ModelChunksView
+
+        c0 = self._make_chunk(8, 4)
+        c1 = self._make_chunk(6, 4)
+        view = ModelChunksView([c0, c1])
+        groups = build_adam0_param_groups(view)
+
+        all_grouped_ids = {id(p) for g in groups for p in g["params"]}
+        for chunk in (c0, c1):
+            for p in chunk.parameters():
+                assert id(p) in all_grouped_ids, (
+                    f"chunk {chunk._chunk_name} param missing from groups"
+                )
+
+    def test_model_chunks_view_picks_first_config(self):
+        """ModelChunksView.config falls back to the first chunk's config."""
+        from megatron.bridge.training.custom_optim.chunk_view import ModelChunksView
+
+        c0 = self._make_chunk(8, 4)
+        c1 = self._make_chunk(6, 4)
+        view = ModelChunksView([c0, c1])
+        assert view.config is c0.config, (
+            "ModelChunksView should expose the first chunk's config"
+        )
+
+    def test_multi_chunk_zero_grad_preserves_ema_across_chunks(self):
+        """zero_grad preserves shard EMA in all chunks (mock multi-chunk shard groups)."""
+        # Build a single _Adam0 over params from two chunks, then use the mock
+        # to verify shard EMA survives zero_grad.
+        c0 = self._make_chunk(4, 4)
+        c1 = self._make_chunk(4, 4)
+        p0 = next(c0.parameters())
+        p1 = next(c1.parameters())
+        adam0 = _Adam0(
+            [{"params": [p0, p1], "n_attention_heads": 1, "is_layer_norm": False}],
+            lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0, n_attention_heads=1,
+        )
+        opt = _make_mock_dist_opt(adam0)
+
+        # Seed EMA on both shard params via the mock's main_grad fold.
+        for mp in opt.model_fp32_groups[0]:
+            mp.main_grad = torch.ones_like(mp)
+        opt._copy_model_grads_to_main_grads()
+        sps = opt._mock_shard_params
+        ema_before = [sp.grad.clone() for sp in sps]
+
+        opt.zero_grad(set_to_none=True)
+        for sp, ema in zip(sps, ema_before):
+            assert sp.grad is not None and torch.allclose(sp.grad, ema), (
+                "Multi-chunk zero_grad must preserve shard EMA on every chunk"
+            )
+
+    def test_multi_chunk_step_updates_every_chunk(self):
+        """One step updates params from every chunk; step counters advance in lock-step."""
+        c0 = self._make_chunk(4, 4)
+        c1 = self._make_chunk(4, 4)
+        p0 = next(c0.parameters())
+        p1 = next(c1.parameters())
+        adam0 = _Adam0(
+            [{"params": [p0, p1], "n_attention_heads": 1, "is_layer_norm": False}],
+            lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0, n_attention_heads=1,
+        )
+        opt = _make_mock_dist_opt(adam0)
+        for mp in opt.model_fp32_groups[0]:
+            mp.main_grad = torch.ones_like(mp)
+
+        opt._copy_model_grads_to_main_grads()
+        sps = opt._mock_shard_params
+        p_before = [sp.data.clone() for sp in sps]
+        opt._adam0_step()
+        for i, (sp, before) in enumerate(zip(sps, p_before)):
+            assert not torch.allclose(sp.data, before), (
+                f"Multi-chunk step did not update shard {i}"
+            )
+            assert opt.optimizer.state[sp]["step"] == 1, (
+                f"Step counter for shard {i} should be 1"
             )

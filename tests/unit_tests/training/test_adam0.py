@@ -162,6 +162,97 @@ class TestMCoreLinearQKVGrouping:
 
 
 # ---------------------------------------------------------------------------
+# Tests: legacy fused-QKV opt-in via `adam0_n_attention_heads` hint
+# ---------------------------------------------------------------------------
+
+
+class _LegacyFusedQKVModel(nn.Module):
+    """Mimics HF-style attention with a single c_attn weight packing Q‖K‖V.
+
+    The opt-in hint `adam0_n_attention_heads` exposes the total head count
+    (n_q + 2*n_kv) so the grouping recovers the head structure that the
+    name alone cannot.
+    """
+
+    def __init__(self, n_q=4, n_kv=2, head_dim=8, d_in=32, with_hint=True):
+        super().__init__()
+        d_out = (n_q + 2 * n_kv) * head_dim
+        self.c_attn = nn.Linear(d_in, d_out, bias=False)
+        if with_hint:
+            # The hint goes on the MODULE, not the parameter, so MCore TE wrappers
+            # (which proxy attribute access to inner modules) still see it.
+            self.c_attn.adam0_n_attention_heads = n_q + 2 * n_kv
+        # Add a non-attention 2D layer so grouping has something else to do.
+        self.proj = nn.Linear(d_out, d_in, bias=False)
+
+        class _Cfg:
+            num_attention_heads = n_q
+
+        self.config = _Cfg()
+
+
+class TestLegacyFusedQKVOptIn:
+    """`adam0_n_attention_heads` hint on a legacy fused-QKV module routes it
+    through the attention path instead of triggering the hard-reject."""
+
+    def test_opt_in_routes_legacy_qkv_to_attention_group(self):
+        model = _LegacyFusedQKVModel(n_q=4, n_kv=2, with_hint=True)
+        groups = group_parameters_llm_2d1d_only(model)
+        c_attn_id = id(model.c_attn.weight)
+        owning = next(
+            (g for g in groups if any(id(p) == c_attn_id for p in g["params"])),
+            None,
+        )
+        assert owning is not None, "c_attn.weight not in any group"
+        assert owning["rule"] == "adam0_att", (
+            "Opt-in legacy fused-QKV must route to attention group"
+        )
+        assert owning["n_attention_heads"] == 4 + 2 * 2, (
+            "Head count must match the hint (n_q + 2*n_kv)"
+        )
+
+    def test_without_hint_still_rejects(self):
+        """Without the hint, legacy fused-QKV still raises (preserves old behaviour)."""
+        model = _LegacyFusedQKVModel(with_hint=False)
+        with pytest.raises(ValueError, match="fused QKV"):
+            group_parameters_llm_2d1d_only(model)
+
+    def test_opt_in_does_not_consume_non_fused_layers(self):
+        """Other linears (e.g. proj) still route to their normal groups."""
+        model = _LegacyFusedQKVModel(with_hint=True)
+        groups = group_parameters_llm_2d1d_only(model)
+        proj_id = id(model.proj.weight)
+        owning = next(
+            (g for g in groups if any(id(p) == proj_id for p in g["params"])),
+            None,
+        )
+        assert owning is not None and owning["rule"] == "adam0", (
+            "Non-attention linear should still be in a plain adam0 group"
+        )
+
+    def test_opt_in_runs_step_without_error(self):
+        """End-to-end: a model with an opted-in fused-QKV layer steps successfully."""
+        model = _LegacyFusedQKVModel(n_q=4, n_kv=2, head_dim=8, d_in=16, with_hint=True)
+        groups = build_adam0_param_groups(model)
+        opt = _Adam0(groups, lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0,
+                     n_attention_heads=1)
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+        assert opt.state[model.c_attn.weight]["step"] == 1, (
+            "Opt-in fused-QKV must participate in the optimizer step"
+        )
+
+    def test_opt_in_hint_must_be_positive_int(self):
+        """An invalid hint type is ignored; the layer is rejected normally."""
+        model = _LegacyFusedQKVModel(with_hint=True)
+        # Override with a bad value — not a positive int → opt-in disabled.
+        model.c_attn.adam0_n_attention_heads = 0
+        with pytest.raises(ValueError, match="fused QKV"):
+            group_parameters_llm_2d1d_only(model)
+
+
+# ---------------------------------------------------------------------------
 # Tests: TE/MCore parallel class routing
 # ---------------------------------------------------------------------------
 
@@ -288,6 +379,112 @@ class TestIdentifierKeys:
         )
         assert owning is not None, "No group owns linear_proj.weight"
         assert owning["n_attention_heads"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Tests: tied weights (e.g. embed_tokens.weight == lm_head.weight)
+# ---------------------------------------------------------------------------
+
+
+class _TiedEmbedHeadModel(nn.Module):
+    """Tiny model with lm_head.weight = embed_tokens.weight (same Parameter)."""
+
+    def __init__(self, vocab=10, hidden=8):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab, hidden)
+        self.lm_head = nn.Linear(hidden, vocab, bias=False)
+        self.lm_head.weight = self.embed_tokens.weight   # tie!
+
+
+class TestTiedWeights:
+    """Tied embedding ↔ lm_head: the shared parameter must appear in exactly
+    one group and receive exactly one update per step (not two).
+
+    The grouping pipeline already de-duplicates by `id()` in two places:
+      - `seen` set guards the `trainable` collection
+      - `handled` set guards the per-module classification loop
+    These tests verify that property end-to-end.
+    """
+
+    def test_tied_param_is_same_object(self):
+        """Sanity: lm_head.weight IS embed_tokens.weight (same Parameter)."""
+        m = _TiedEmbedHeadModel()
+        assert m.lm_head.weight is m.embed_tokens.weight
+        assert id(m.lm_head.weight) == id(m.embed_tokens.weight)
+
+    def test_tied_param_appears_in_exactly_one_group(self):
+        """Shared param ID appears in 1 group, not 2 (one per alias)."""
+        m = _TiedEmbedHeadModel()
+        groups = build_adam0_param_groups(m)
+        shared_id = id(m.embed_tokens.weight)
+        occurrences = sum(
+            1 for g in groups for p in g["params"] if id(p) == shared_id
+        )
+        assert occurrences == 1, (
+            f"Tied embed/head weight should appear in exactly 1 group, got {occurrences}"
+        )
+
+    def test_total_grouped_param_count_dedupes_tied(self):
+        """Sum of params across groups == unique trainable params (no double count)."""
+        m = _TiedEmbedHeadModel()
+        groups = build_adam0_param_groups(m)
+        total_grouped = sum(len(g["params"]) for g in groups)
+        unique_trainable = len(_all_trainable_param_ids(m))
+        # named_parameters() de-duplicates by default, so unique_trainable counts
+        # the shared param once.  The grouping must do the same.
+        assert total_grouped == unique_trainable, (
+            f"Group total ({total_grouped}) != unique params ({unique_trainable}); "
+            "tied param appears to be double-counted"
+        )
+
+    def test_tied_param_step_advances_by_one_per_call(self):
+        """One Adam0.step() → state[shared_p]['step'] increments by 1, not 2."""
+        m = _TiedEmbedHeadModel()
+        groups = build_adam0_param_groups(m)
+        opt = _Adam0(groups, lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0,
+                     n_attention_heads=1)
+        shared = m.embed_tokens.weight
+        shared.grad = torch.ones_like(shared)
+        opt.step()
+        assert opt.state[shared]["step"] == 1, (
+            f"step counter should be 1 after one .step() (got {opt.state[shared]['step']}); "
+            "tied param was updated twice"
+        )
+
+    def test_tied_param_position_updates_once(self):
+        """A single Adam0.step() produces the same shift as one (non-tied) update.
+
+        If the tied param were in two groups, .step() would update it twice
+        and the resulting delta would be ~2x the single-update delta.
+        """
+        # Reference: untied model with same shape, one update.
+        torch.manual_seed(0)
+        ref_param = nn.Parameter(torch.zeros(10, 8))
+        ref_opt = _Adam0(
+            [{"params": [ref_param], "n_attention_heads": 1, "is_vector": False,
+              "is_decoupled_lr": False, "wd_mult": 1.0, "lr_mult": 1.0,
+              "is_expert_parallel": False}],
+            lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0, n_attention_heads=1,
+        )
+        ref_param.grad = torch.ones_like(ref_param)
+        ref_opt.step()
+        single_update_delta = ref_param.data.clone()
+
+        # Tied model: same starting weights, same gradient.
+        torch.manual_seed(0)
+        m = _TiedEmbedHeadModel()
+        m.embed_tokens.weight.data.zero_()
+        groups = build_adam0_param_groups(m)
+        opt = _Adam0(groups, lr=1e-3, beta1=0.9, eps=1e-8, weight_decay=0.0,
+                     n_attention_heads=1)
+        m.embed_tokens.weight.grad = torch.ones_like(m.embed_tokens.weight)
+        opt.step()
+        tied_delta = m.embed_tokens.weight.data.clone()
+
+        assert torch.allclose(single_update_delta, tied_delta, atol=1e-6), (
+            f"Tied param received double update; "
+            f"max_diff={(single_update_delta - tied_delta).abs().max():.2e}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1697,6 +1894,13 @@ class TestAdam0FP32OptimizerCheckpoint:
         opt.is_stub_optimizer = False
         return opt
 
+    def test_sharded_state_dict_raises_until_implemented(self):
+        """sharded_state_dict must error clearly until distributed checkpointing is implemented."""
+        p = nn.Parameter(torch.randn(4, 4))
+        opt = self._make_opt(p)
+        with pytest.raises(NotImplementedError, match="distributed-checkpoint"):
+            opt.sharded_state_dict({})
+
     class _Chunk:
         def __init__(self, *ps): self._ps = ps
         def parameters(self): return iter(self._ps)
@@ -2005,6 +2209,104 @@ class TestAdam0Float16OptimizerCheckpoint:
         bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
         opt2 = self._make_opt(bf16_fresh, fp32_fresh)
         opt2.load_state_dict(sd_bare)  # must not raise
+
+    # ---- legacy flat format compatibility -----------------------------------
+    # Pre-MCore-wrap checkpoints used a flat layout: {'state': ..., 'param_groups': ...}
+    # with adam0_ema at the top level (no 'optimizer' wrapper).  The current
+    # load_state_dict must accept that format so old runs still resume.
+
+    def test_load_state_dict_accepts_legacy_flat_format(self):
+        """Legacy flat format (no 'optimizer' wrapper) loads without error."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        ema_val = torch.full((4, 4), 4.5)
+        fp32.grad = ema_val.clone()
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        # Advance step counter so state['step'] is non-trivial.
+        opt.optimizer.step()
+
+        # Build a legacy-format dict: PyTorch base state_dict + adam0_ema at top.
+        legacy_sd = opt.optimizer.state_dict()  # {'state': ..., 'param_groups': ...}
+        assert 'optimizer' not in legacy_sd, "Inner state_dict should NOT wrap under 'optimizer'"
+        legacy_sd['adam0_ema'] = [[ema_val.clone()]]
+
+        # Fresh optimizer loads the legacy dict.
+        fp32_fresh = nn.Parameter(fp32.data.clone())
+        bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
+        opt2 = self._make_opt(bf16_fresh, fp32_fresh)
+        opt2.load_state_dict(legacy_sd)  # must not raise
+
+        # Step counter restored.
+        assert opt2.optimizer.state[fp32_fresh].get('step') == 1, (
+            "step counter must be restored from legacy flat format"
+        )
+        # EMA restored to fp32 master grad.
+        assert torch.allclose(fp32_fresh.grad, ema_val), (
+            "EMA must be restored from legacy 'adam0_ema' key"
+        )
+
+    def test_load_state_dict_legacy_without_ema_is_graceful(self):
+        """Legacy format AND missing adam0_ema: should still restore steps."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        fp32.grad = torch.ones(4, 4) * 0.1
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        opt.optimizer.step()
+
+        legacy_sd = opt.optimizer.state_dict()  # no adam0_ema, no 'optimizer' wrapper
+        assert 'optimizer' not in legacy_sd
+        assert 'adam0_ema' not in legacy_sd
+
+        fp32_fresh = nn.Parameter(fp32.data.clone())
+        bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
+        opt2 = self._make_opt(bf16_fresh, fp32_fresh)
+        opt2.load_state_dict(legacy_sd)  # must not raise
+
+        assert opt2.optimizer.state[fp32_fresh].get('step') == 1
+
+    def test_sharded_state_dict_raises_until_implemented(self):
+        """Calling .sharded_state_dict() must error clearly, not silently drop EMA.
+
+        Until the distributed-checkpoint path is implemented, raising guides
+        users to the positional state_dict() instead of producing a checkpoint
+        that loads back to zero-initialised EMA.
+        """
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        with pytest.raises(NotImplementedError, match="distributed-checkpoint"):
+            opt.sharded_state_dict({})
+
+    def test_wrapped_and_legacy_formats_restore_identical_state(self):
+        """Wrapped and legacy formats round-trip the SAME state."""
+        fp32 = nn.Parameter(torch.randn(4, 4))
+        ema_val = torch.full((4, 4), 7.0)
+        fp32.grad = ema_val.clone()
+        bf16 = nn.Parameter(fp32.data.bfloat16())
+        opt = self._make_opt(bf16, fp32)
+        opt.optimizer.step()
+
+        wrapped_sd = opt.state_dict()         # {'optimizer': ..., 'adam0_ema': ...}
+        legacy_sd  = opt.optimizer.state_dict()
+        legacy_sd['adam0_ema'] = wrapped_sd['adam0_ema']
+
+        def _load_fresh(sd):
+            fp32_fresh = nn.Parameter(fp32.data.clone())
+            bf16_fresh = nn.Parameter(fp32_fresh.data.bfloat16())
+            opt_fresh = self._make_opt(bf16_fresh, fp32_fresh)
+            opt_fresh.load_state_dict(sd)
+            return fp32_fresh, opt_fresh
+
+        fp32_w, opt_w = _load_fresh(wrapped_sd)
+        fp32_l, opt_l = _load_fresh(legacy_sd)
+
+        assert torch.allclose(fp32_w.grad, fp32_l.grad), (
+            "Wrapped and legacy formats must restore identical EMAs"
+        )
+        assert (opt_w.optimizer.state[fp32_w]['step']
+                == opt_l.optimizer.state[fp32_l]['step']), (
+            "Wrapped and legacy formats must restore identical step counters"
+        )
 
     # ---- parity: N steps + checkpoint + M steps == N+M continuous ----------
 
