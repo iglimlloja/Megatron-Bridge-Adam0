@@ -203,16 +203,18 @@ def _pickle_tensor(t: torch.Tensor) -> bytes:
 WORLD_SIZE = 2
 
 
-@pytest.mark.timeout(120)
 def test_mlp_variance_sharded_matches_full_matrix():
-    """H=1 MLP weight: 2-rank shard with all_reduce equals full-matrix variance."""
+    """H=1 MLP weight: 2-rank shard with all_reduce equals full-matrix variance.
+
+    Per-test timeout enforcement comes from `_run_spawned()`'s ctx.join(timeout=60),
+    which terminates any hanging child processes after 60s.
+    """
     torch.manual_seed(123)
     full_grad = torch.randn(8, 6)  # 8 rows, 4 per rank
     payload = _pickle_tensor(full_grad)
     _run_spawned(_variance_mlp_sharded_worker, WORLD_SIZE, payload)
 
 
-@pytest.mark.timeout(120)
 def test_attention_variance_sharded_matches_full_matrix():
     """H=4 attention weight: 2-rank whole-head shards (no comm) match full-matrix."""
     torch.manual_seed(124)
@@ -222,7 +224,6 @@ def test_attention_variance_sharded_matches_full_matrix():
     _run_spawned(_variance_attention_local_worker, WORLD_SIZE, payload)
 
 
-@pytest.mark.timeout(120)
 def test_is_vector_variance_sharded_matches_full():
     """is_vector path: 1D shard with all_reduce on col/total matches full vector."""
     torch.manual_seed(125)
